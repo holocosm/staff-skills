@@ -10,7 +10,7 @@ import {
   type CommandResult,
   type StaffEnv,
 } from "../skills/staff-cleanup/scripts/shared";
-import { DEFAULT_CONFIG, runSetup } from "../skills/staff-setup/scripts/setup";
+import { DEFAULT_CONFIG, runSetup, showConfig, updateConfig } from "../skills/staff-setup/scripts/setup";
 
 function withTempDir(fn: (dir: string) => void) {
   const scratch = resolve(import.meta.dir, "../.scratch");
@@ -320,6 +320,146 @@ describe("staff-setup", () => {
       const preserved = runSetup({ configPath, checkTool: () => true });
       expect(preserved.config.status).toBe("exists");
       expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual(custom);
+    });
+  });
+
+  test("showConfig returns structured config and human-friendly summary for existing and missing files", () => {
+    withTempDir((dir) => {
+      const configPath = join(dir, "chief", "chief-staff.json");
+      const missing = showConfig({ configPath });
+      expect(missing.exists).toBe(false);
+      expect(missing.path).toBe(configPath);
+      expect(missing.config).toEqual(DEFAULT_CONFIG);
+      expect(missing.summary.length).toBeGreaterThanOrEqual(6);
+
+      const custom = {
+        idle: "45m",
+        target_ref: "origin/develop",
+        keep_handles: ["omp:12345678"],
+        keep_projects: ["alpha"],
+        keep_branches: ["release/v1"],
+        rotate_mb: { agy: 30, omp: 15 },
+      };
+      mkdirSync(join(dir, "chief"), { recursive: true });
+      writeFileSync(configPath, JSON.stringify(custom, null, 2));
+
+      const present = showConfig({ configPath });
+      expect(present.exists).toBe(true);
+      expect(present.config).toEqual(custom);
+      expect(present.summary.some((line) => line.includes("45m"))).toBe(true);
+      expect(present.summary.some((line) => line.includes("origin/develop"))).toBe(true);
+      expect(present.summary.some((line) => line.includes("alpha"))).toBe(true);
+    });
+  });
+
+  test("updateConfig validates schema strictly and rejects unknown keys or invalid values", () => {
+    withTempDir((dir) => {
+      const configPath = join(dir, "chief", "chief-staff.json");
+      expect(() => updateConfig({ configPath, patch: { unknown_key: true } as Record<string, unknown> })).toThrow(/unknown key/i);
+      expect(() => updateConfig({ configPath, patch: { idle: "soon" } })).toThrow(/idle/i);
+      expect(() => updateConfig({ configPath, patch: { target_ref: "bad ref" } })).toThrow(/target_ref/i);
+      expect(() => updateConfig({ configPath, patch: { keep_handles: "not-an-array" } })).toThrow(/keep_handles/i);
+      expect(() => updateConfig({ configPath, patch: { keep_projects: [123] } })).toThrow(/keep_projects/i);
+      expect(() => updateConfig({ configPath, patch: { rotate_mb: { agy: -5 } } })).toThrow(/rotate_mb\.agy/i);
+      expect(() => updateConfig({ configPath, patch: { rotate_mb: { omp: 0 } } })).toThrow(/rotate_mb\.omp/i);
+      expect(() => updateConfig({ configPath, patch: { rotate_mb: { extra: 10 } } })).toThrow(/rotate_mb/i);
+      expect(existsSync(configPath)).toBe(false);
+    });
+  });
+
+  test("updateConfig supports --dry-run preview with diff without mutating disk", () => {
+    withTempDir((dir) => {
+      const configPath = join(dir, "chief", "chief-staff.json");
+      runSetup({ configPath, checkTool: () => true });
+      const originalRaw = readFileSync(configPath, "utf8");
+
+      const preview = updateConfig({
+        configPath,
+        dryRun: true,
+        patch: { idle: "15m", keep_projects: ["core"], rotate_mb: { agy: 40 } },
+      });
+
+      expect(preview.dry_run).toBe(true);
+      expect(preview.status).toBe("would_update");
+      expect(preview.diff).toEqual({
+        idle: { before: "30m", after: "15m" },
+        keep_projects: { before: [], after: ["core"] },
+        "rotate_mb.agy": { before: 25, after: 40 },
+      });
+      expect(readFileSync(configPath, "utf8")).toBe(originalRaw);
+    });
+  });
+
+  test("updateConfig supports merge mode for arrays, unchanged detection, and atomic write without leftover temp files", () => {
+    withTempDir((dir) => {
+      const configDir = join(dir, "chief");
+      const configPath = join(configDir, "chief-staff.json");
+      runSetup({ configPath, checkTool: () => true });
+
+      const first = updateConfig({
+        configPath,
+        patch: { keep_projects: ["alpha", "beta"], keep_branches: ["main"] },
+      });
+      expect(first.status).toBe("updated");
+      expect(first.config.keep_projects).toEqual(["alpha", "beta"]);
+
+      const merged = updateConfig({
+        configPath,
+        merge: true,
+        patch: { keep_projects: ["beta", "gamma"] },
+      });
+      expect(merged.status).toBe("updated");
+      expect(merged.config.keep_projects).toEqual(["alpha", "beta", "gamma"]);
+      expect(merged.config.keep_branches).toEqual(["main"]);
+      expect(merged.diff).toEqual({
+        keep_projects: { before: ["alpha", "beta"], after: ["alpha", "beta", "gamma"] },
+      });
+
+      const noop = updateConfig({
+        configPath,
+        merge: true,
+        patch: { keep_projects: ["alpha", "beta"] },
+      });
+      expect(noop.status).toBe("unchanged");
+      expect(noop.diff).toEqual({});
+
+      const files = new Bun.Glob("*").scanSync({ cwd: configDir });
+      expect([...files]).toEqual(["chief-staff.json"]);
+      expect(JSON.parse(readFileSync(configPath, "utf8"))).toEqual(merged.config);
+    });
+  });
+
+  test("updateConfig CLI supports --set (repeatable) and --update JSON patch", () => {
+    withTempDir((dir) => {
+      const configPath = join(dir, "chief", "chief-staff.json");
+      const script = resolve(import.meta.dir, "../skills/staff-setup/scripts/setup.ts");
+      const runCli = (args: string[]) => defaultCommandRunner(["bun", "--no-env-file", script, "--config", configPath, ...args]);
+
+      const initRes = runCli([]);
+      expect(initRes.exitCode).toBe(0);
+
+      const setRes = runCli(["--set", "idle=20m", "--set", "rotate_mb.omp=15", "--set", "keep_projects=app,api"]);
+      expect(setRes.exitCode).toBe(0);
+      const setPayload = JSON.parse(setRes.stdout.trim());
+      expect(setPayload.status).toBe("updated");
+      expect(setPayload.config.idle).toBe("20m");
+      expect(setPayload.config.rotate_mb).toEqual({ agy: 25, omp: 15 });
+      expect(setPayload.config.keep_projects).toEqual(["app", "api"]);
+
+      const showRes = runCli(["--show"]);
+      expect(showRes.exitCode).toBe(0);
+      const showPayload = JSON.parse(showRes.stdout.trim());
+      expect(showPayload.exists).toBe(true);
+      expect(showPayload.config.idle).toBe("20m");
+
+      const patchRes = runCli(["--update", JSON.stringify({ keep_projects: ["web"] }), "--merge", "--dry-run"]);
+      expect(patchRes.exitCode).toBe(0);
+      const patchPayload = JSON.parse(patchRes.stdout.trim());
+      expect(patchPayload.status).toBe("would_update");
+      expect(patchPayload.config.keep_projects).toEqual(["app", "api", "web"]);
+
+      const badRes = runCli(["--update", "{not-json}"]);
+      expect(badRes.exitCode).not.toBe(0);
     });
   });
 });

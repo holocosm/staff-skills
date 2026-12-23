@@ -1,16 +1,35 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
-export const DEFAULT_CONFIG = {
+export interface StaffConfig {
+  idle: string;
+  target_ref: string;
+  keep_handles: string[];
+  keep_projects: string[];
+  keep_branches: string[];
+  rotate_mb: { agy: number; omp: number };
+}
+
+export const DEFAULT_CONFIG: StaffConfig = {
   idle: "30m",
   target_ref: "origin/main",
-  keep_handles: [] as string[],
-  keep_projects: [] as string[],
-  keep_branches: [] as string[],
+  keep_handles: [],
+  keep_projects: [],
+  keep_branches: [],
   rotate_mb: { agy: 25, omp: 20 },
 };
 
+const ALLOWED_TOP_KEYS = new Set([
+  "idle",
+  "target_ref",
+  "keep_handles",
+  "keep_projects",
+  "keep_branches",
+  "rotate_mb",
+]);
+const ALLOWED_ROTATE_KEYS = new Set(["agy", "omp"]);
+const IDLE_DURATION_RE = /^\d+[smhd]$/;
 const REQUIRED_TOOLS = ["mise", "bun", "moshi-hook", "herdr", "git"] as const;
 const OPTIONAL_TOOLS = ["gh", "tmux"] as const;
 
@@ -37,6 +56,182 @@ export interface SetupReport {
   };
 }
 
+export interface ShowConfigReport {
+  path: string;
+  exists: boolean;
+  config: StaffConfig;
+  summary: string[];
+}
+
+export interface FieldDiff {
+  before: unknown;
+  after: unknown;
+}
+
+export interface UpdateConfigOptions {
+  configPath?: string;
+  patch: Record<string, unknown>;
+  merge?: boolean;
+  dryRun?: boolean;
+}
+
+export interface UpdateConfigReport {
+  dry_run: boolean;
+  path: string;
+  status: "updated" | "unchanged" | "would_update";
+  merged: boolean;
+  config: StaffConfig;
+  diff: Record<string, FieldDiff>;
+}
+
+const cloneDefaultConfig = (): StaffConfig => ({
+  idle: DEFAULT_CONFIG.idle,
+  target_ref: DEFAULT_CONFIG.target_ref,
+  keep_handles: [],
+  keep_projects: [],
+  keep_branches: [],
+  rotate_mb: { ...DEFAULT_CONFIG.rotate_mb },
+});
+
+const resolveConfigPath = (configPath?: string): string =>
+  configPath ?? join(process.env.HOME ?? "", ".moshi", "chief", "chief-staff.json");
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function writeFileAtomic(filePath: string, content: string): void {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    writeFileSync(tmpPath, content, "utf8");
+    renameSync(tmpPath, filePath);
+  } catch (error) {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      /* best-effort cleanup */
+    }
+    throw error;
+  }
+}
+
+function readNormalizedConfig(configPath: string): { exists: boolean; config: StaffConfig; existingKeys?: string[] } {
+  if (!existsSync(configPath)) return { exists: false, config: cloneDefaultConfig() };
+  const raw = readFileSync(configPath, "utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`invalid JSON in ${configPath}`);
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error(`config in ${configPath} must be a JSON object`);
+  }
+  const base = cloneDefaultConfig();
+  const existingKeys = Object.keys(parsed);
+  if (typeof parsed.idle === "string" && parsed.idle.trim()) base.idle = parsed.idle.trim();
+  if (typeof parsed.target_ref === "string" && parsed.target_ref.trim()) base.target_ref = parsed.target_ref.trim();
+  if (Array.isArray(parsed.keep_handles)) {
+    base.keep_handles = parsed.keep_handles.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+  }
+  if (Array.isArray(parsed.keep_projects)) {
+    base.keep_projects = parsed.keep_projects.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+  }
+  if (Array.isArray(parsed.keep_branches)) {
+    base.keep_branches = parsed.keep_branches.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+  }
+  if (isPlainObject(parsed.rotate_mb)) {
+    if (typeof parsed.rotate_mb.agy === "number" && Number.isFinite(parsed.rotate_mb.agy) && parsed.rotate_mb.agy > 0) {
+      base.rotate_mb.agy = parsed.rotate_mb.agy;
+    }
+    if (typeof parsed.rotate_mb.omp === "number" && Number.isFinite(parsed.rotate_mb.omp) && parsed.rotate_mb.omp > 0) {
+      base.rotate_mb.omp = parsed.rotate_mb.omp;
+    }
+  }
+  return { exists: true, config: base, existingKeys };
+}
+
+function validateStringList(key: string, value: unknown): string[] {
+  if (!Array.isArray(value)) throw new Error(`${key} must be an array of non-empty strings`);
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || item.trim().length === 0) {
+      throw new Error(`${key} entries must be non-empty strings`);
+    }
+    const trimmed = item.trim();
+    if (!out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
+
+function validatePositiveNumber(key: string, value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`${key} must be a positive finite number`);
+  }
+  return value;
+}
+
+function validatePatch(patch: unknown): Partial<StaffConfig> {
+  if (!isPlainObject(patch)) throw new Error("update patch must be a JSON object");
+  const validated: Partial<StaffConfig> = {};
+
+  for (const [key, value] of Object.entries(patch)) {
+    if (!ALLOWED_TOP_KEYS.has(key)) {
+      throw new Error(`unknown key '${key}' in config patch`);
+    }
+    if (key === "idle") {
+      if (typeof value !== "string" || !IDLE_DURATION_RE.test(value.trim())) {
+        throw new Error("idle must be a duration string matching ^\\d+[smhd]$ (e.g. 30m, 2h)");
+      }
+      validated.idle = value.trim();
+    } else if (key === "target_ref") {
+      if (typeof value !== "string" || value.trim().length === 0 || /\s/.test(value.trim())) {
+        throw new Error("target_ref must be a non-empty git ref without whitespace");
+      }
+      validated.target_ref = value.trim();
+    } else if (key === "keep_handles" || key === "keep_projects" || key === "keep_branches") {
+      validated[key] = validateStringList(key, value);
+    } else if (key === "rotate_mb") {
+      if (!isPlainObject(value)) throw new Error("rotate_mb must be an object with agy/omp numbers");
+      const nextRot: Partial<StaffConfig["rotate_mb"]> = {};
+      for (const [rotKey, rotVal] of Object.entries(value)) {
+        if (!ALLOWED_ROTATE_KEYS.has(rotKey)) {
+          throw new Error(`unknown key 'rotate_mb.${rotKey}' in config patch`);
+        }
+        nextRot[rotKey as "agy" | "omp"] = validatePositiveNumber(`rotate_mb.${rotKey}`, rotVal);
+      }
+      validated.rotate_mb = nextRot as StaffConfig["rotate_mb"];
+    }
+  }
+  return validated;
+}
+
+function mergeStringLists(current: string[], incoming: string[], merge: boolean): string[] {
+  if (!merge) return [...incoming];
+  const out = [...current];
+  for (const item of incoming) {
+    if (!out.includes(item)) out.push(item);
+  }
+  return out;
+}
+
+const sameStringArray = (a: string[], b: string[]): boolean =>
+  a.length === b.length && a.every((v, i) => v === b[i]);
+
+function formatSummaryLines(config: StaffConfig): string[] {
+  const list = (items: string[]) => (items.length ? items.join(", ") : "(none)");
+  return [
+    `idle: ${config.idle}`,
+    `target_ref: ${config.target_ref}`,
+    `keep_handles: ${list(config.keep_handles)}`,
+    `keep_projects: ${list(config.keep_projects)}`,
+    `keep_branches: ${list(config.keep_branches)}`,
+    `rotate_mb: agy=${config.rotate_mb.agy}MB, omp=${config.rotate_mb.omp}MB`,
+  ];
+}
+
 export function defaultToolChecker(tool: string): boolean {
   try {
     return typeof Bun.which(tool) === "string";
@@ -46,8 +241,7 @@ export function defaultToolChecker(tool: string): boolean {
 }
 
 export function runSetup(options: SetupOptions = {}): SetupReport {
-  const homeDir = process.env.HOME ?? "";
-  const configPath = options.configPath ?? join(homeDir, ".moshi", "chief", "chief-staff.json");
+  const configPath = resolveConfigPath(options.configPath);
   const dryRun = Boolean(options.dryRun);
   const check = options.checkTool ?? defaultToolChecker;
 
@@ -70,17 +264,14 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
     status = "exists";
     try {
       const parsed = JSON.parse(readFileSync(configPath, "utf8"));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        existingKeys = Object.keys(parsed);
-      }
+      if (isPlainObject(parsed)) existingKeys = Object.keys(parsed);
     } catch {
       existingKeys = [];
     }
   } else if (dryRun) {
     status = "would_create";
   } else {
-    mkdirSync(dirname(configPath), { recursive: true });
-    writeFileSync(configPath, `${JSON.stringify(DEFAULT_CONFIG, null, 2)}\n`, "utf8");
+    writeFileAtomic(configPath, `${JSON.stringify(DEFAULT_CONFIG, null, 2)}\n`);
     status = "created";
   }
 
@@ -92,6 +283,81 @@ export function runSetup(options: SetupOptions = {}): SetupReport {
   };
 }
 
+export function showConfig(options: { configPath?: string } = {}): ShowConfigReport {
+  const configPath = resolveConfigPath(options.configPath);
+  const { exists, config } = readNormalizedConfig(configPath);
+  return { path: configPath, exists, config, summary: formatSummaryLines(config) };
+}
+
+export function updateConfig(options: UpdateConfigOptions): UpdateConfigReport {
+  const configPath = resolveConfigPath(options.configPath);
+  const merge = Boolean(options.merge);
+  const dryRun = Boolean(options.dryRun);
+  const validated = validatePatch(options.patch);
+  const { config: current } = readNormalizedConfig(configPath);
+
+  const next: StaffConfig = {
+    idle: validated.idle ?? current.idle,
+    target_ref: validated.target_ref ?? current.target_ref,
+    keep_handles: validated.keep_handles
+      ? mergeStringLists(current.keep_handles, validated.keep_handles, merge)
+      : [...current.keep_handles],
+    keep_projects: validated.keep_projects
+      ? mergeStringLists(current.keep_projects, validated.keep_projects, merge)
+      : [...current.keep_projects],
+    keep_branches: validated.keep_branches
+      ? mergeStringLists(current.keep_branches, validated.keep_branches, merge)
+      : [...current.keep_branches],
+    rotate_mb: {
+      agy: validated.rotate_mb?.agy ?? current.rotate_mb.agy,
+      omp: validated.rotate_mb?.omp ?? current.rotate_mb.omp,
+    },
+  };
+
+  const diff: Record<string, FieldDiff> = {};
+  if (next.idle !== current.idle) diff.idle = { before: current.idle, after: next.idle };
+  if (next.target_ref !== current.target_ref) diff.target_ref = { before: current.target_ref, after: next.target_ref };
+  if (!sameStringArray(next.keep_handles, current.keep_handles)) diff.keep_handles = { before: current.keep_handles, after: next.keep_handles };
+  if (!sameStringArray(next.keep_projects, current.keep_projects)) diff.keep_projects = { before: current.keep_projects, after: next.keep_projects };
+  if (!sameStringArray(next.keep_branches, current.keep_branches)) diff.keep_branches = { before: current.keep_branches, after: next.keep_branches };
+  if (next.rotate_mb.agy !== current.rotate_mb.agy) diff["rotate_mb.agy"] = { before: current.rotate_mb.agy, after: next.rotate_mb.agy };
+  if (next.rotate_mb.omp !== current.rotate_mb.omp) diff["rotate_mb.omp"] = { before: current.rotate_mb.omp, after: next.rotate_mb.omp };
+
+  const changed = Object.keys(diff).length > 0;
+  let status: UpdateConfigReport["status"];
+  if (!changed) {
+    status = "unchanged";
+  } else if (dryRun) {
+    status = "would_update";
+  } else {
+    writeFileAtomic(configPath, `${JSON.stringify(next, null, 2)}\n`);
+    status = "updated";
+  }
+
+  return { dry_run: dryRun, path: configPath, status, merged: merge, config: next, diff };
+}
+
+function parseSetPairs(pairs: string[]): Record<string, unknown> {
+  const patch: Record<string, unknown> = {};
+  for (const entry of pairs) {
+    const eq = entry.indexOf("=");
+    if (eq <= 0) throw new Error(`invalid --set entry '${entry}'; expected key=value`);
+    const key = entry.slice(0, eq).trim();
+    const rawVal = entry.slice(eq + 1);
+    if (key === "rotate_mb.agy" || key === "rotate_mb.omp") {
+      const num = Number(rawVal.trim());
+      const sub = key.split(".")[1]!;
+      const existing = isPlainObject(patch.rotate_mb) ? patch.rotate_mb : {};
+      patch.rotate_mb = { ...existing, [sub]: num };
+    } else if (key === "keep_handles" || key === "keep_projects" || key === "keep_branches") {
+      patch[key] = rawVal.trim() === "" ? [] : rawVal.split(",").map((v) => v.trim());
+    } else {
+      patch[key] = rawVal;
+    }
+  }
+  return patch;
+}
+
 if (import.meta.main) {
   try {
     const { values } = parseArgs({
@@ -99,14 +365,55 @@ if (import.meta.main) {
       options: {
         config: { type: "string" },
         "dry-run": { type: "boolean", default: false },
+        show: { type: "boolean", default: false },
+        update: { type: "string" },
+        set: { type: "string", multiple: true, default: [] },
+        merge: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
     });
     if (values.help) {
-      console.log("Usage: mise x bun -- bun --no-env-file setup.ts [--config <path>] [--dry-run]");
+      console.log(
+        "Usage: mise x bun -- bun --no-env-file setup.ts [--config <path>] [--dry-run] [--show] [--update '<json-patch>'] [--set key=value]... [--merge]",
+      );
       process.exit(0);
     }
-    console.log(JSON.stringify(runSetup({ configPath: values.config, dryRun: values["dry-run"] })));
+    if (values.show && (values.update !== undefined || values.set.length > 0)) {
+      throw new Error("--show cannot be combined with --update or --set");
+    }
+    if (values.show) {
+      console.log(JSON.stringify(showConfig({ configPath: values.config })));
+    } else if (values.update !== undefined || values.set.length > 0) {
+      let jsonPatch: Record<string, unknown> = {};
+      if (values.update !== undefined) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(values.update);
+        } catch {
+          throw new Error("--update value must be valid JSON");
+        }
+        if (!isPlainObject(parsed)) throw new Error("--update value must be a JSON object");
+        jsonPatch = parsed;
+      }
+      const setPatch = parseSetPairs(values.set);
+      const combinedRotate =
+        isPlainObject(jsonPatch.rotate_mb) && isPlainObject(setPatch.rotate_mb)
+          ? { ...jsonPatch.rotate_mb, ...setPatch.rotate_mb }
+          : undefined;
+      const patch = {
+        ...jsonPatch,
+        ...setPatch,
+        ...(combinedRotate ? { rotate_mb: combinedRotate } : {}),
+      };
+      console.log(JSON.stringify(updateConfig({
+        configPath: values.config,
+        patch,
+        merge: values.merge,
+        dryRun: values["dry-run"],
+      })));
+    } else {
+      console.log(JSON.stringify(runSetup({ configPath: values.config, dryRun: values["dry-run"] })));
+    }
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

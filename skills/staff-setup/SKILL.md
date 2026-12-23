@@ -1,18 +1,92 @@
 ---
 name: staff-setup
-description: Verify required host tools and idempotently initialize ~/.moshi/chief/chief-staff.json for Chief of Staff skills.
+description: Verify required host tools and run a guided wizard to initialize, inspect, edit, or import ~/.moshi/chief/chief-staff.json for Chief of Staff skills.
 ---
 
-Run the bundled setup script to check readiness and initialize the optional configuration file without overwriting existing user exclusions:
+Use the bundled `scripts/setup.ts` script (relative to this skill directory) for **all** reads, validations, and updates. Never hand-edit `~/.moshi/chief/chief-staff.json`.
+
+## Interaction rules
+
+- Use the host agent's native interactive question tool when available and safe (for example across `agy`, `omp`, or `copilot`).
+- Fall back to a plain numbered Markdown menu when no interactive question tool is available or when PTY notices (such as `moshi-hook` stdin injections) could auto-submit prompts.
+
+## Guided wizard flow
+
+### P1 — Confirm start
+
+Ask the user to confirm they want to run `staff-setup`.
+
+- If **No** → exit immediately without reading or modifying any files.
+- If **Yes** → continue to **P2**.
+
+### P2 — Check readiness & config presence
+
+Run:
 
 ```zsh
-mise x bun -- bun --no-env-file scripts/setup.ts --dry-run
+mise x bun -- bun --no-env-file scripts/setup.ts
 ```
 
-Omit `--dry-run` to create `~/.moshi/chief/chief-staff.json` with safe defaults if it does not exist (override path with `--config <path>`).
+- Checks required tools (`mise`, `bun`, `moshi-hook`, `herdr`, `git`) and optional tools (`gh`, `tmux`).
+- If `chief-staff.json` already exists (`status: "exists"`), leave it untouched and go to **P3**.
+- If missing (`status: "created"`), initialize it with safe defaults and go to **P3**. Do **not** read Chief memory or instructions yet.
 
-### What it checks and creates
+(Use `--dry-run` first if the user explicitly asked for a preview; override path with `--config <path>`.)
 
-- **Required tools:** `mise`, `bun`, `moshi-hook`, `herdr`, `git` (`ready: true` only when all are present).
-- **Optional tools:** `gh`, `tmux`.
-- **Config file (`~/.moshi/chief/chief-staff.json`):** Created only if missing (`status: "created"` / `"would_create"`). When already present (`status: "exists"`), it is left completely untouched.
+### P3 — Summary & main menu
+
+Run:
+
+```zsh
+mise x bun -- bun --no-env-file scripts/setup.ts --show
+```
+
+Show the config file path and the user-friendly summary fields (`idle`, `target_ref`, `keep_handles`, `keep_projects`, `keep_branches`, `rotate_mb.agy`, `rotate_mb.omp`), then present this menu:
+
+1. Leave as is / finish → exit.
+2. Edit → go to **P4.M1**.
+3. Import from Chief memory and instructions → go to **P4.M2**.
+
+### P4.M1 — Edit wizard
+
+Walk each config parameter one by one in grill-me style:
+
+1. `idle` (duration string matching `^\d+[smhd]$`, e.g. `30m`, `1h`)
+2. `target_ref` (non-empty git ref without whitespace, e.g. `origin/main`)
+3. `keep_handles` (string list of protected session handles)
+4. `keep_projects` (string list of protected project names)
+5. `keep_branches` (string list of protected branch names)
+6. `rotate_mb.agy` (positive number in MB)
+7. `rotate_mb.omp` (positive number in MB)
+
+Rules for every prompt in **P4.M1**:
+
+- Do **not** add any `(Recommended)` label.
+- Always put **`Skip / continue`** as the first option.
+- Collect only the values the user chooses to change, validate and apply them via `scripts/setup.ts`:
+
+```zsh
+mise x bun -- bun --no-env-file scripts/setup.ts --update '<json-patch>'
+```
+
+You can also pass repeatable `--set key=value` flags (e.g. `--set idle=45m --set rotate_mb.agy=30 --set keep_projects=app,api`) and `--merge` to union/dedupe array fields instead of replacing them. Once applied (or if all fields were skipped), return to **P3**.
+
+### P4.M2 — Import from Chief memory and instructions
+
+1. Ask for explicit confirmation **before** reading any files, including this privacy/exposure warning:
+
+   > Reading Chief's `MEMORY.md` and `AGENTS.md` brings any information they contain into the model context where it could be exposed. Confirm only if you want to proceed.
+
+2. If **declined** → return to **P3**.
+3. If **confirmed** → inspect Chief's `MEMORY.md` and `AGENTS.md` only for rules matching the `chief-staff.json` schema (`idle`, `target_ref`, `keep_handles`, `keep_projects`, `keep_branches`, `rotate_mb`).
+4. If no matching candidates are found → tell the user and return to **P3**.
+5. If candidates are found → preview the validated diff without writing:
+
+```zsh
+mise x bun -- bun --no-env-file scripts/setup.ts --update '<json-patch>' --merge --dry-run
+```
+
+Show the proposed changes in a **P3**-like user-friendly summary (before → after values) and ask the user to **Apply** or **Discard**:
+
+- **Apply:** re-run the same `setup.ts --update ... --merge` command without `--dry-run`, report the result, and return to **P3**.
+- **Discard:** make no changes and return to **P3**.
