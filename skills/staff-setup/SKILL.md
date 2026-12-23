@@ -21,6 +21,8 @@ Ask the user to confirm they want to run `staff-setup`.
 
 ### P2 — Check readiness & config presence
 
+Only proceed here after explicit **P1** confirmation; creating `~/.moshi/chief/chief-staff.json` never happens silently.
+
 Run:
 
 ```zsh
