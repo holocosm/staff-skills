@@ -1,6 +1,6 @@
 ---
 name: staff-cleanup
-description: Audit and safely clean up idle Moshi/Herdr agent sessions, orphan panes, and merged linked worktrees across any harness (agy, omp, copilot).
+description: Designed for Moshi Chief — audit and safely clean up idle Moshi/Herdr agent sessions, orphan panes, and merged linked worktrees across any harness (agy, omp, copilot).
 ---
 
 Use the bundled deterministic scripts under `scripts/` (relative to this skill directory) instead of chaining ad-hoc shell checks.
