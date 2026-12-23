@@ -1,0 +1,402 @@
+import { statSync } from "node:fs";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+import {
+  agentHandle, agentHandleAliases, auditWorktree,
+  COMPACT_CONTEXT_REMAINING_MAX, defaultEnv,
+  fetchAgents, fetchHerdrState, fetchTasks, fetchTidyPreview, isBusyStatus,
+  loadChiefStaffConfig, normalizePath, parseWorktreePorcelain, pathContains, resolvePrimaryRepo,
+  type AuditedAgent, type AuditedWorktree, type HerdrPane, type HerdrTab, type HerdrWorkspace,
+  type HistoryInfo, type MergedPrEntry, type RawAgentItem, type RawTaskItem, type RawTidyCandidate,
+  type StaffEnv,
+} from "./shared";
+
+export interface TmuxPane { target: string; pid: number | null; command: string; cwd: string; }
+export interface ProcessEntry { pid: number; ppid: number; etime: string; cmd: string; }
+export interface IdleShellPane {
+  pane_id: string; workspace_id: string; tab_id: string;
+  cwd: string | null; foreground_cwd: string | null;
+  protected: boolean; candidate_close: boolean; blockers: string[];
+}
+export interface AuditOptions {
+  idle?: string; targetRef?: string; repos?: string[]; configPath?: string;
+  skipGh?: boolean; skipFetch?: boolean;
+}
+export interface AuditReport {
+  generated_at: string; idle_threshold: string; target_ref: string; warnings: string[];
+  chief_workspace_ids: string[]; chief_tab_ids: string[]; chief_pane_ids: string[];
+  agents: AuditedAgent[];
+  tasks: { open: RawTaskItem[]; ended_count: number };
+  tidy_preview: RawTidyCandidate[];
+  multiplexers: {
+    tmux_running: boolean; tmux_sessions: string[]; tmux_panes: TmuxPane[];
+    moshi_hook_processes: ProcessEntry[]; herdr_workspaces: HerdrWorkspace[];
+    herdr_tabs: HerdrTab[]; idle_shell_panes: IdleShellPane[];
+  };
+  worktrees: AuditedWorktree[];
+  summary: {
+    agent_count: number; candidate_close_handles: string[]; candidate_compact_handles: string[];
+    candidate_rotate_handles: string[]; idle_shell_pane_ids: string[];
+    worktree_count: number; candidate_remove_worktrees: string[]; protected_worktrees: string[];
+  };
+}
+
+function fetchTmuxState(env: StaffEnv) {
+  const ls = env.run(["tmux", "ls"]);
+  if (ls.exitCode !== 0) return { running: false, sessions: [] as string[], panes: [] as TmuxPane[] };
+  const sessions = ls.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const res = env.run(["tmux", "list-panes", "-a", "-F", "#{session_name}:#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}"]);
+  const panes = res.exitCode !== 0 ? [] : res.stdout.split(/\r?\n/).filter((l) => l.trim()).map((line) => {
+    const [target = "", pidRaw = "", command = "", cwd = ""] = line.split("\t");
+    const pid = Number.parseInt(pidRaw, 10);
+    return { target, pid: Number.isFinite(pid) ? pid : null, command, cwd };
+  });
+  return { running: true, sessions, panes };
+}
+
+function fetchMoshiHookProcesses(env: StaffEnv): ProcessEntry[] {
+  const res = env.run(["ps", "-eo", "pid,ppid,etime,args"]);
+  if (res.exitCode !== 0) return [];
+  return res.stdout.split(/\r?\n/).slice(1).flatMap((line) => {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+    return m && m[4]!.includes("moshi-hook")
+      ? [{ pid: Number(m[1]), ppid: Number(m[2]), etime: m[3]!, cmd: m[4]! }]
+      : [];
+  });
+}
+
+/** Stat-only native history size measurement. Never opens transcript contents. */
+export function measureSessionHistory(
+  agent: RawAgentItem,
+  pane: HerdrPane | undefined,
+  env: StaffEnv,
+  rotateMb: { agy: number; omp: number } = { agy: 25, omp: 20 },
+): HistoryInfo {
+  const source = agent.source.toLowerCase();
+  const agyBytes = rotateMb.agy * 1_000_000;
+  const ompBytes = rotateMb.omp * 1_000_000;
+  const unknown = (kind: HistoryInfo["kind"], threshold: number | null, reason: string, paths: string[] = []): HistoryInfo => ({
+    kind, status: "unknown", paths, bytes: null, threshold_bytes: threshold, needs_rotation: false, reason,
+  });
+
+  if (source === "antigravity" || source === "agy") {
+    const base = join(env.agyConversationsDir ?? join(env.homeDir, ".gemini", "antigravity-cli", "conversations"), `${agent.sessionId}.db`);
+    const paths: string[] = [];
+    let bytes = 0;
+    for (const p of [base, `${base}-wal`]) {
+      try { const info = statSync(p); if (info.isFile()) { paths.push(p); bytes += info.size; } } catch { /* absent */ }
+    }
+    return paths.length === 0
+      ? unknown("agy", agyBytes, `history database not found for session ${agent.sessionId}`)
+      : { kind: "agy", status: "measured", paths, bytes, threshold_bytes: agyBytes, needs_rotation: bytes >= agyBytes };
+  }
+
+  if (source === "omp") {
+    const sessionPath = pane?.agent_session?.kind === "path" && typeof pane.agent_session.value === "string" ? pane.agent_session.value : null;
+    if (!sessionPath) return unknown("omp", ompBytes, "no exact session .jsonl path reported by Herdr agent_session");
+    try {
+      const info = statSync(sessionPath);
+      if (!info.isFile()) return unknown("omp", ompBytes, "session path is not a regular file", [sessionPath]);
+      return { kind: "omp", status: "measured", paths: [sessionPath], bytes: info.size, threshold_bytes: ompBytes, needs_rotation: info.size >= ompBytes };
+    } catch {
+      return unknown("omp", ompBytes, "session .jsonl file not accessible", [sessionPath]);
+    }
+  }
+
+  return unknown("unknown", null, `unsupported session source '${agent.source}'`);
+}
+
+function tasksForAgent(agent: RawAgentItem, openTasks: RawTaskItem[]): RawTaskItem[] {
+  const aliases = new Set(agentHandleAliases(agent.source, agent.sessionId));
+  return openTasks.filter((t) =>
+    aliases.has(t.handle) || (t.sessionId && t.sessionId === agent.sessionId) || Boolean(agent.paneId && t.paneId === agent.paneId),
+  );
+}
+
+function discoverPrimaryRepos(panes: HerdrPane[], explicitRepos: string[], env: StaffEnv): string[] {
+  const seen = new Set<string>();
+  const repos: string[] = [];
+  for (const dir of [...explicitRepos, ...panes.flatMap((p) => [p.cwd, p.foreground_cwd].filter((v): v is string => Boolean(v)))]) {
+    const primary = resolvePrimaryRepo(dir, env);
+    if (!primary) continue;
+    const norm = normalizePath(primary);
+    if (!seen.has(norm)) { seen.add(norm); repos.push(norm); }
+  }
+  return repos;
+}
+
+export function buildAuditReport(env: StaffEnv, options: AuditOptions = {}): AuditReport {
+  const warnings: string[] = [];
+  const cfg = loadChiefStaffConfig(options.configPath ?? env.configPath, warnings);
+  const idle = options.idle ?? cfg.idle;
+  const targetRef = options.targetRef ?? cfg.target_ref;
+  const keepHandles = new Set(cfg.keep_handles);
+  const keepProjects = new Set(cfg.keep_projects);
+  const keepBranches = new Set(cfg.keep_branches);
+
+  const rawAgents = fetchAgents(env, warnings);
+  const tasks = fetchTasks(env, warnings);
+  const tidyCandidates = fetchTidyPreview(env, idle, warnings);
+  const herdr = fetchHerdrState(env, warnings);
+  const tmux = fetchTmuxState(env);
+  const moshiHookProcesses = fetchMoshiHookProcesses(env);
+
+  const paneById = new Map(herdr.panes.map((p) => [p.pane_id, p]));
+  const tidyByHandle = new Map(tidyCandidates.map((c) => [c.handle, c]));
+  const tidyByPaneId = new Map(tidyCandidates.filter((c) => c.paneId).map((c) => [c.paneId!, c]));
+
+  const chiefPaneIds = new Set<string>();
+  const chiefTabIds = new Set<string>();
+  const chiefWorkspaceIds = new Set<string>();
+  for (const a of rawAgents) {
+    if (!a.chief) continue;
+    if (a.paneId) chiefPaneIds.add(a.paneId);
+    if (a.tabId) chiefTabIds.add(a.tabId);
+    const ws = a.paneId ? paneById.get(a.paneId)?.workspace_id : undefined;
+    if (ws) chiefWorkspaceIds.add(ws);
+  }
+
+  const handleByPaneId = new Map<string, string>();
+  const agents: AuditedAgent[] = rawAgents.map((raw) => {
+    const handle = agentHandle(raw.source, raw.sessionId);
+    const aliases = agentHandleAliases(raw.source, raw.sessionId);
+    const pane = raw.paneId ? paneById.get(raw.paneId) : undefined;
+    const tidy = tidyByHandle.get(handle) ?? (raw.paneId ? tidyByPaneId.get(raw.paneId) : undefined);
+    const openTasks = tasksForAgent(raw, tasks.open);
+    const history = measureSessionHistory(raw, pane, env, cfg.rotate_mb);
+    const isChief = Boolean(raw.chief);
+    const busy = isBusyStatus(raw.status);
+    const pinnedHandle = aliases.some((al) => keepHandles.has(al));
+    const pinnedProject = Boolean(raw.project && keepProjects.has(raw.project));
+    const pinnedBranch = Boolean(raw.branch && keepBranches.has(raw.branch));
+    const isProtected = isChief || busy || openTasks.length > 0 || pinnedHandle || pinnedProject || pinnedBranch;
+    const blockers: string[] = [];
+    if (isChief) blockers.push("chief session");
+    if (busy) blockers.push(`status is ${raw.status}`);
+    if (openTasks.length > 0) blockers.push(`open task(s): ${openTasks.map((t) => t.id).join(", ")}`);
+    if (pinnedHandle) blockers.push("pinned handle");
+    if (pinnedProject) blockers.push("pinned project");
+    if (pinnedBranch) blockers.push(`pinned branch: ${raw.branch}`);
+    if (!tidy && !isProtected) blockers.push(`not listed by moshi-hook chief tidy --idle ${idle}`);
+
+    const candidateClose = !isProtected && Boolean(tidy);
+    const candidateRotate = history.needs_rotation;
+    const statusLower = raw.status.toLowerCase();
+    const contextRemaining = typeof raw.contextRemaining === "number" ? raw.contextRemaining : null;
+    const candidateCompact =
+      raw.source.toLowerCase() === "antigravity" &&
+      (statusLower === "idle" || statusLower === "done") &&
+      contextRemaining !== null && contextRemaining <= COMPACT_CONTEXT_REMAINING_MAX &&
+      !candidateClose && !candidateRotate;
+
+    if (raw.paneId) handleByPaneId.set(raw.paneId, handle);
+    return {
+      handle, source: raw.source, session_id: raw.sessionId,
+      pane_id: raw.paneId ?? null, tab_id: raw.tabId ?? pane?.tab_id ?? null,
+      workspace_id: pane?.workspace_id ?? null, project: raw.project ?? null,
+      title: raw.title ?? null, status: raw.status, chief: isChief,
+      context_remaining: contextRemaining, branch: raw.branch ?? null,
+      cwd: pane?.cwd ?? null, foreground_cwd: pane?.foreground_cwd ?? null,
+      idle_seconds: tidy?.idleSeconds ?? null, tidy_candidate: Boolean(tidy),
+      open_tasks: openTasks.map((t) => t.id), history,
+      eligibility: { protected: isProtected, candidate_close: candidateClose, candidate_compact: candidateCompact, candidate_rotate: candidateRotate, blockers },
+    };
+  });
+
+  const idleShellPanes: IdleShellPane[] = herdr.panes
+    .filter((p) => !p.agent && !handleByPaneId.has(p.pane_id))
+    .map((p) => {
+      const blockers: string[] = [];
+      let isProtected = false;
+      if (chiefWorkspaceIds.has(p.workspace_id) || chiefTabIds.has(p.tab_id)) { isProtected = true; blockers.push("inside Chief workspace/tab"); }
+      if (isBusyStatus(p.agent_status)) { isProtected = true; blockers.push(`pane status is ${p.agent_status}`); }
+      return {
+        pane_id: p.pane_id, workspace_id: p.workspace_id, tab_id: p.tab_id,
+        cwd: p.cwd ?? null, foreground_cwd: p.foreground_cwd ?? null,
+        protected: isProtected, candidate_close: !isProtected, blockers,
+      };
+    });
+
+  const mergedPrCache = new Map<string, MergedPrEntry[] | null>();
+  const worktrees: AuditedWorktree[] = [];
+  for (const repo of discoverPrimaryRepos(herdr.panes, options.repos ?? [], env)) {
+    if (!options.skipFetch) {
+      const f = env.run(["git", "-C", repo, "fetch", "origin", "--prune"]);
+      if (f.exitCode !== 0) warnings.push(`git fetch origin failed for ${repo} (exit ${f.exitCode})`);
+    }
+    const wt = env.run(["git", "-C", repo, "worktree", "list", "--porcelain"]);
+    if (wt.exitCode !== 0) { warnings.push(`git worktree list --porcelain failed for ${repo}`); continue; }
+    for (const entry of parseWorktreePorcelain(wt.stdout).slice(1)) {
+      worktrees.push(auditWorktree(repo, entry, herdr.panes, handleByPaneId, targetRef, env, {
+        skipGh: options.skipGh, mergedPrCache, chiefPaneIds, keepBranches,
+      }));
+    }
+  }
+
+  return {
+    generated_at: new Date(env.nowMs ?? Date.now()).toISOString(),
+    idle_threshold: idle, target_ref: targetRef, warnings,
+    chief_workspace_ids: [...chiefWorkspaceIds], chief_tab_ids: [...chiefTabIds], chief_pane_ids: [...chiefPaneIds],
+    agents, tasks: { open: tasks.open, ended_count: tasks.ended.length }, tidy_preview: tidyCandidates,
+    multiplexers: {
+      tmux_running: tmux.running, tmux_sessions: tmux.sessions, tmux_panes: tmux.panes,
+      moshi_hook_processes: moshiHookProcesses, herdr_workspaces: herdr.workspaces,
+      herdr_tabs: herdr.tabs, idle_shell_panes: idleShellPanes,
+    },
+    worktrees,
+    summary: {
+      agent_count: agents.length,
+      candidate_close_handles: agents.filter((a) => a.eligibility.candidate_close).map((a) => a.handle),
+      candidate_compact_handles: agents.filter((a) => a.eligibility.candidate_compact).map((a) => a.handle),
+      candidate_rotate_handles: agents.filter((a) => a.eligibility.candidate_rotate).map((a) => a.handle),
+      idle_shell_pane_ids: idleShellPanes.filter((p) => p.candidate_close).map((p) => p.pane_id),
+      worktree_count: worktrees.length,
+      candidate_remove_worktrees: worktrees.filter((w) => w.eligibility.candidate_remove).map((w) => w.path),
+      protected_worktrees: worktrees.filter((w) => w.eligibility.protected).map((w) => w.path),
+    },
+  };
+}
+
+function terseCode(blocker: string, idleThreshold: string): string {
+  if (blocker === "chief session" || blocker === "occupied by Chief") return "chief";
+  if (blocker === "pinned handle" || blocker === "pinned project" || blocker.startsWith("pinned branch:")) return "pinned";
+  const status = /^status is (\S+)$/.exec(blocker);
+  if (status) return status[1]!.toLowerCase();
+  const tasks = /^open task\(s\): (.+)$/.exec(blocker);
+  if (tasks) return `task:${tasks[1]!.replaceAll(", ", ",")}`;
+  if (blocker.startsWith("not listed by moshi-hook chief tidy --idle ")) return `idle<${idleThreshold}`;
+  const dirty = /^worktree has (\d+) uncommitted change\(s\)$/.exec(blocker);
+  if (dirty) return `dirty(${dirty[1]})`;
+  const occBusy = /^occupant pane (\S+) is (\S+)$/.exec(blocker);
+  if (occBusy) return `occ:${occBusy[1]}:${occBusy[2]!.toLowerCase()}`;
+  const occ = /^occupied by pane (\S+)/.exec(blocker);
+  if (occ) return `occ:${occ[1]}`;
+  if (blocker.startsWith("checkout directory already missing")) return "missing";
+  if (blocker.includes("is not an ancestor of") || blocker.includes("is not reachable from")) return "unmerged";
+  return blocker;
+}
+
+export interface ProdAuditReport {
+  warn?: string[];
+  compact?: Array<{ h: string; p: string; ctx: number | null }>;
+  rotate?: Array<{ h: string; p: string; mb: number }>;
+  close?: Array<{ h?: string; p?: string; wt?: string; br?: string; pr?: number }>;
+  shells?: Array<{ pane: string; cwd: string | null }>;
+  keep?: Array<[string, string]>;
+}
+
+/**
+ * High-signal production JSON output: disjoint action buckets with agents and
+ * linked worktrees pre-joined, terse blocker codes, and empty/default noise omitted.
+ */
+export function formatProdAudit(report: AuditReport): ProdAuditReport {
+  const consumedWt = new Set<string>();
+  const compact: NonNullable<ProdAuditReport["compact"]> = [];
+  const rotate: NonNullable<ProdAuditReport["rotate"]> = [];
+  const close: NonNullable<ProdAuditReport["close"]> = [];
+  const keep: NonNullable<ProdAuditReport["keep"]> = [];
+
+  const wtMerged = (w: AuditedWorktree) => w.reachability.status === "reachable" || w.reachability.status === "merged_pr";
+  const matchWorktree = (a: AuditedAgent) =>
+    report.worktrees.find((w) =>
+      w.occupants.some((o) => (a.pane_id && o.pane_id === a.pane_id) || o.handle === a.handle) ||
+      (a.cwd ? pathContains(w.path, a.cwd) : false),
+    );
+
+  for (const a of report.agents) {
+    const label = a.project ?? a.title ?? a.handle;
+    const wt = matchWorktree(a);
+    if (wt) consumedWt.add(wt.path);
+
+    if (a.eligibility.candidate_compact) compact.push({ h: a.handle, p: label, ctx: a.context_remaining });
+    if (a.eligibility.candidate_rotate && a.history.bytes !== null) {
+      rotate.push({ h: a.handle, p: label, mb: Number((a.history.bytes / 1_000_000).toFixed(1)) });
+    }
+
+    if (a.eligibility.candidate_close) {
+      if (wt) {
+        const otherOccupants = wt.occupants.filter((o) => o.pane_id !== a.pane_id && o.handle !== a.handle);
+        if (wt.exists && !wt.dirty && !wt.eligibility.protected && otherOccupants.length === 0 && wtMerged(wt)) {
+          const entry: NonNullable<ProdAuditReport["close"]>[number] = { h: a.handle, p: label, wt: wt.path };
+          if (wt.branch) entry.br = wt.branch;
+          if (wt.reachability.pr_number !== null) entry.pr = wt.reachability.pr_number;
+          close.push(entry);
+        } else {
+          const wtReasons = wt.eligibility.blockers
+            .map((b) => terseCode(b, report.idle_threshold))
+            .filter((code) => !code.startsWith(`occ:${a.pane_id ?? "\0"}`));
+          keep.push([label, `wt:${[...new Set(wtReasons)].join(",") || "blocked"}`]);
+        }
+      } else {
+        close.push({ h: a.handle, p: label });
+      }
+    } else {
+      const codes = new Set(a.eligibility.blockers.map((b) => terseCode(b, report.idle_threshold)));
+      if (wt) {
+        for (const b of wt.eligibility.blockers) {
+          const code = terseCode(b, report.idle_threshold);
+          if (!code.startsWith(`occ:${a.pane_id ?? "\0"}`)) codes.add(code);
+        }
+      }
+      keep.push([label, [...codes].join(",") || "kept"]);
+    }
+  }
+
+  for (const wt of report.worktrees) {
+    if (consumedWt.has(wt.path)) continue;
+    if (wt.eligibility.candidate_remove) {
+      const entry: NonNullable<ProdAuditReport["close"]>[number] = { wt: wt.path };
+      if (wt.branch) entry.br = wt.branch;
+      if (wt.reachability.pr_number !== null) entry.pr = wt.reachability.pr_number;
+      close.push(entry);
+    } else {
+      const codes = [...new Set(wt.eligibility.blockers.map((b) => terseCode(b, report.idle_threshold)))];
+      keep.push([wt.branch ?? wt.path, codes.join(",") || "kept"]);
+    }
+  }
+
+  const shells = report.multiplexers.idle_shell_panes
+    .filter((p) => p.candidate_close)
+    .map((p) => ({ pane: p.pane_id, cwd: p.cwd }));
+
+  const out: ProdAuditReport = {};
+  if (report.warnings.length) out.warn = report.warnings;
+  if (compact.length) out.compact = compact;
+  if (rotate.length) out.rotate = rotate;
+  if (close.length) out.close = close;
+  if (shells.length) out.shells = shells;
+  if (keep.length) out.keep = keep;
+  return out;
+}
+
+if (import.meta.main) {
+  try {
+    const { values } = parseArgs({
+      strict: true,
+      options: {
+        idle: { type: "string" },
+        target: { type: "string" },
+        config: { type: "string" },
+        repo: { type: "string", multiple: true, default: [] },
+        "skip-gh": { type: "boolean", default: false },
+        "skip-fetch": { type: "boolean", default: false },
+        full: { type: "boolean", default: false },
+        pretty: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+    if (values.help) {
+      console.log("Usage: mise x bun -- bun --no-env-file audit.ts [--idle 30m] [--target origin/main] [--config <path>] [--repo <path>...] [--skip-gh] [--skip-fetch] [--full] [--pretty]");
+      process.exit(0);
+    }
+    const report = buildAuditReport(defaultEnv(), {
+      idle: values.idle, targetRef: values.target, configPath: values.config, repos: values.repo,
+      skipGh: values["skip-gh"], skipFetch: values["skip-fetch"],
+    });
+    const payload = values.full ? report : formatProdAudit(report);
+    console.log(values.pretty ? JSON.stringify(payload, null, 2) : JSON.stringify(payload));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
+}

@@ -1,0 +1,9 @@
+.scratch/
+node_modules/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

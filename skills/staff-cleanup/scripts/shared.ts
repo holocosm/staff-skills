@@ -1,0 +1,459 @@
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+export const AGY_ROTATE_BYTES = 25_000_000;
+export const OMP_ROTATE_BYTES = 20_000_000;
+export const COMPACT_CONTEXT_REMAINING_MAX = 30;
+export const DEFAULT_IDLE_DURATION = "30m";
+export const DEFAULT_TARGET_REF = "origin/main";
+
+export interface ChiefStaffConfig {
+  idle: string;
+  target_ref: string;
+  keep_handles: string[];
+  keep_projects: string[];
+  keep_branches: string[];
+  rotate_mb: { agy: number; omp: number };
+}
+
+export const DEFAULT_CHIEF_STAFF_CONFIG: ChiefStaffConfig = {
+  idle: DEFAULT_IDLE_DURATION,
+  target_ref: DEFAULT_TARGET_REF,
+  keep_handles: [],
+  keep_projects: [],
+  keep_branches: [],
+  rotate_mb: { agy: 25, omp: 20 },
+};
+
+export interface CommandResult { exitCode: number; stdout: string; stderr: string; }
+export type CommandRunner = (cmd: string[], options?: { cwd?: string }) => CommandResult;
+
+export interface StaffEnv {
+  homeDir: string;
+  run: CommandRunner;
+  nowMs?: number;
+  configPath?: string;
+  agyConversationsDir?: string;
+  agySettingsPath?: string;
+}
+
+export interface RawAgentItem {
+  source: string;
+  sessionId: string;
+  tabId?: string;
+  paneId?: string;
+  title?: string;
+  project?: string;
+  status: string;
+  chief?: boolean;
+  contextRemaining?: number;
+  branch?: string;
+}
+
+export interface RawTaskItem {
+  id: string;
+  handle: string;
+  sessionId?: string;
+  paneId?: string;
+  brief?: string;
+  state: string;
+  startedAt?: number;
+}
+
+export interface RawTidyCandidate {
+  handle: string;
+  paneId?: string;
+  tabId?: string;
+  project?: string;
+  title?: string;
+  status?: string;
+  idleSeconds?: number;
+}
+
+export interface HerdrWorkspace {
+  workspace_id: string;
+  label?: string;
+  number?: number;
+  active_tab_id?: string;
+  agent_status?: string;
+  focused?: boolean;
+  pane_count?: number;
+  tab_count?: number;
+}
+
+export interface HerdrTab {
+  tab_id: string;
+  workspace_id: string;
+  label?: string;
+  number?: number;
+  pane_count?: number;
+  agent_status?: string;
+  focused?: boolean;
+}
+
+export interface HerdrPane {
+  pane_id: string;
+  workspace_id: string;
+  tab_id: string;
+  cwd?: string;
+  foreground_cwd?: string;
+  agent?: string;
+  agent_session?: { agent?: string; kind?: string; source?: string; value?: string };
+  agent_status?: string;
+  focused?: boolean;
+  terminal_title?: string;
+}
+
+export interface HistoryInfo {
+  kind: "agy" | "omp" | "unknown";
+  status: "measured" | "unknown";
+  paths: string[];
+  bytes: number | null;
+  threshold_bytes: number | null;
+  needs_rotation: boolean;
+  reason?: string;
+}
+
+export interface AgentEligibility {
+  protected: boolean;
+  candidate_close: boolean;
+  candidate_compact: boolean;
+  candidate_rotate: boolean;
+  blockers: string[];
+}
+
+export interface AuditedAgent {
+  handle: string;
+  source: string;
+  session_id: string;
+  pane_id: string | null;
+  tab_id: string | null;
+  workspace_id: string | null;
+  project: string | null;
+  title: string | null;
+  status: string;
+  chief: boolean;
+  context_remaining: number | null;
+  branch: string | null;
+  cwd: string | null;
+  foreground_cwd: string | null;
+  idle_seconds: number | null;
+  tidy_candidate: boolean;
+  open_tasks: string[];
+  history: HistoryInfo;
+  eligibility: AgentEligibility;
+}
+
+export interface WorktreeEntry {
+  path: string;
+  head_sha: string | null;
+  branch: string | null;
+  detached: boolean;
+  bare: boolean;
+  prunable: boolean;
+}
+
+export interface WorktreeOccupant {
+  pane_id: string;
+  workspace_id: string;
+  tab_id: string;
+  agent: string | null;
+  agent_status: string | null;
+  handle: string | null;
+  cwd: string | null;
+  foreground_cwd: string | null;
+  matched_via: "cwd" | "foreground_cwd" | "both";
+}
+
+export interface MergeReachability {
+  target_ref: string;
+  status: "reachable" | "merged_pr" | "unmerged" | "unknown";
+  pr_number: number | null;
+  pr_url: string | null;
+  merge_commit_sha: string | null;
+  reason?: string;
+}
+
+export interface AuditedWorktree extends WorktreeEntry {
+  primary_repo: string;
+  exists: boolean;
+  dirty: boolean;
+  status_entries: string[];
+  occupants: WorktreeOccupant[];
+  reachability: MergeReachability;
+  eligibility: {
+    protected: boolean;
+    candidate_remove: boolean;
+    blockers: string[];
+  };
+}
+
+export interface MergedPrEntry {
+  number: number;
+  url: string;
+  headRefOid: string;
+  mergeCommit?: { oid?: string } | null;
+}
+
+export function defaultCommandRunner(cmd: string[], options?: { cwd?: string }): CommandResult {
+  try {
+    const proc = Bun.spawnSync(cmd, { cwd: options?.cwd, stdout: "pipe", stderr: "pipe" });
+    return { exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+  } catch (error) {
+    return { exitCode: 127, stdout: "", stderr: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export const defaultConfigPath = (homeDir: string) => join(homeDir, ".moshi", "chief", "chief-staff.json");
+
+export function defaultEnv(): StaffEnv {
+  const homeDir = process.env.HOME ?? "";
+  return {
+    homeDir,
+    run: defaultCommandRunner,
+    nowMs: Date.now(),
+    configPath: defaultConfigPath(homeDir),
+    agyConversationsDir: join(homeDir, ".gemini", "antigravity-cli", "conversations"),
+    agySettingsPath: join(homeDir, ".gemini", "antigravity-cli", "settings.json"),
+  };
+}
+
+export function safeJson<T>(raw: string): T | null {
+  try { return JSON.parse(raw) as T; } catch { return null; }
+}
+
+const stringList = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [];
+
+export function loadChiefStaffConfig(configPath: string | undefined, warnings: string[]): ChiefStaffConfig {
+  if (!configPath || !existsSync(configPath)) return { ...DEFAULT_CHIEF_STAFF_CONFIG, rotate_mb: { ...DEFAULT_CHIEF_STAFF_CONFIG.rotate_mb } };
+  const parsed = safeJson<Record<string, unknown>>(readFileSync(configPath, "utf8"));
+  if (!parsed || typeof parsed !== "object") {
+    warnings.push(`invalid JSON in ${configPath}; using defaults`);
+    return { ...DEFAULT_CHIEF_STAFF_CONFIG, rotate_mb: { ...DEFAULT_CHIEF_STAFF_CONFIG.rotate_mb } };
+  }
+  const rot = (parsed.rotate_mb && typeof parsed.rotate_mb === "object" ? parsed.rotate_mb : {}) as Record<string, unknown>;
+  return {
+    idle: typeof parsed.idle === "string" && parsed.idle.trim() ? parsed.idle.trim() : DEFAULT_IDLE_DURATION,
+    target_ref: typeof parsed.target_ref === "string" && parsed.target_ref.trim() ? parsed.target_ref.trim() : DEFAULT_TARGET_REF,
+    keep_handles: stringList(parsed.keep_handles),
+    keep_projects: stringList(parsed.keep_projects),
+    keep_branches: stringList(parsed.keep_branches),
+    rotate_mb: {
+      agy: typeof rot.agy === "number" && rot.agy > 0 ? rot.agy : DEFAULT_CHIEF_STAFF_CONFIG.rotate_mb.agy,
+      omp: typeof rot.omp === "number" && rot.omp > 0 ? rot.omp : DEFAULT_CHIEF_STAFF_CONFIG.rotate_mb.omp,
+    },
+  };
+}
+
+export const agentHandle = (source: string, sessionId: string) => `${source}:${sessionId.slice(0, 8)}`;
+
+export function agentHandleAliases(source: string, sessionId: string): string[] {
+  const out = new Set([`${source}:${sessionId}`, `${source}:${sessionId.slice(0, 8)}`]);
+  if (sessionId.length >= 13) out.add(`${source}:${sessionId.slice(0, 13)}`);
+  return [...out];
+}
+
+export function normalizePath(p: string): string {
+  const resolved = resolve(p);
+  try { return existsSync(resolved) ? realpathSync(resolved) : resolved; } catch { return resolved; }
+}
+
+export function pathContains(root: string, candidate: string | null | undefined): boolean {
+  if (!candidate) return false;
+  const r = normalizePath(root);
+  const c = normalizePath(candidate);
+  return c === r || c.startsWith(`${r}/`);
+}
+
+export const isBusyStatus = (status: string | undefined) => {
+  const s = (status ?? "").toLowerCase();
+  return s === "working" || s === "blocked" || s === "waiting";
+};
+
+function runJson<T>(env: StaffEnv, cmd: string[], warnings: string[]): T | null {
+  const res = env.run(cmd);
+  if (res.exitCode !== 0) {
+    warnings.push(`${cmd.join(" ")} failed (exit ${res.exitCode})${res.stderr.trim() ? `: ${res.stderr.trim()}` : ""}`);
+    return null;
+  }
+  const parsed = safeJson<T>(res.stdout);
+  if (!parsed) warnings.push(`${cmd.join(" ")} returned invalid JSON`);
+  return parsed;
+}
+
+export function fetchAgents(env: StaffEnv, warnings: string[]): RawAgentItem[] {
+  const data = runJson<{ items?: RawAgentItem[]; local?: { items?: RawAgentItem[] } }>(
+    env, ["moshi-hook", "chief", "agents", "--json"], warnings,
+  );
+  if (!data) return [];
+  if (Array.isArray(data.local?.items)) return data.local.items;
+  if (Array.isArray(data.items)) return data.items;
+  warnings.push("moshi-hook chief agents --json returned unexpected shape");
+  return [];
+}
+
+export function fetchTasks(env: StaffEnv, warnings: string[]): { open: RawTaskItem[]; ended: RawTaskItem[] } {
+  const data = runJson<{ open?: RawTaskItem[]; ended?: RawTaskItem[] }>(
+    env, ["moshi-hook", "chief", "tasks", "--json"], warnings,
+  );
+  return { open: Array.isArray(data?.open) ? data.open : [], ended: Array.isArray(data?.ended) ? data.ended : [] };
+}
+
+export function fetchTidyPreview(env: StaffEnv, idle: string, warnings: string[]): RawTidyCandidate[] {
+  const data = runJson<{ candidates?: RawTidyCandidate[] }>(
+    env, ["moshi-hook", "chief", "tidy", "--idle", idle, "--json"], warnings,
+  );
+  if (!data) return [];
+  if (Array.isArray(data.candidates)) return data.candidates;
+  warnings.push("moshi-hook chief tidy --json returned unexpected shape");
+  return [];
+}
+
+export function fetchHerdrState(env: StaffEnv, warnings: string[]) {
+  const workspaces = runJson<{ result?: { workspaces?: HerdrWorkspace[] } }>(env, ["herdr", "workspace", "list"], warnings)?.result?.workspaces ?? [];
+  const tabs = runJson<{ result?: { tabs?: HerdrTab[] } }>(env, ["herdr", "tab", "list"], warnings)?.result?.tabs ?? [];
+  const panes = runJson<{ result?: { panes?: HerdrPane[] } }>(env, ["herdr", "pane", "list"], warnings)?.result?.panes ?? [];
+  return { workspaces, tabs, panes };
+}
+
+export function parseWorktreePorcelain(output: string): WorktreeEntry[] {
+  return output.trim().split(/\r?\n\r?\n+/).filter(Boolean).flatMap((block) => {
+    const entry: WorktreeEntry = { path: "", head_sha: null, branch: null, detached: false, bare: false, prunable: false };
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith("worktree ")) entry.path = line.slice(9).trim();
+      else if (line.startsWith("HEAD ")) entry.head_sha = line.slice(5).trim();
+      else if (line.startsWith("branch ")) entry.branch = line.slice(7).trim().replace(/^refs\/heads\//, "");
+      else if (line === "detached") entry.detached = true;
+      else if (line === "bare") entry.bare = true;
+      else if (line.startsWith("prunable")) entry.prunable = true;
+    }
+    return entry.path ? [entry] : [];
+  });
+}
+
+export function resolvePrimaryRepo(worktreePath: string, env: StaffEnv): string | null {
+  if (!existsSync(worktreePath)) return null;
+  const res = env.run(["git", "-C", worktreePath, "worktree", "list", "--porcelain"]);
+  return res.exitCode === 0 ? parseWorktreePorcelain(res.stdout)[0]?.path ?? null : null;
+}
+
+export function findWorktreeOccupants(
+  worktreePath: string,
+  panes: HerdrPane[],
+  handleByPaneId: Map<string, string>,
+): WorktreeOccupant[] {
+  return panes.flatMap((pane) => {
+    const matchCwd = pathContains(worktreePath, pane.cwd);
+    const matchFg = pathContains(worktreePath, pane.foreground_cwd);
+    if (!matchCwd && !matchFg) return [];
+    return [{
+      pane_id: pane.pane_id,
+      workspace_id: pane.workspace_id,
+      tab_id: pane.tab_id,
+      agent: pane.agent ?? null,
+      agent_status: pane.agent_status ?? null,
+      handle: handleByPaneId.get(pane.pane_id) ?? null,
+      cwd: pane.cwd ?? null,
+      foreground_cwd: pane.foreground_cwd ?? null,
+      matched_via: matchCwd && matchFg ? "both" : matchCwd ? "cwd" : "foreground_cwd",
+    }];
+  });
+}
+
+export function checkMergeReachability(
+  primaryRepo: string,
+  headSha: string | null,
+  targetRef: string,
+  env: StaffEnv,
+  opts: { skipGh?: boolean; mergedPrCache?: Map<string, MergedPrEntry[] | null> } = {},
+): MergeReachability {
+  const result = (status: MergeReachability["status"], extra: Partial<MergeReachability> = {}): MergeReachability => ({
+    target_ref: targetRef, status, pr_number: null, pr_url: null, merge_commit_sha: null, ...extra,
+  });
+  if (!headSha) return result("unknown", { reason: "HEAD SHA is missing" });
+  if (env.run(["git", "-C", primaryRepo, "rev-parse", "--verify", targetRef]).exitCode !== 0) {
+    return result("unknown", { reason: `target ref '${targetRef}' not found` });
+  }
+  if (env.run(["git", "-C", primaryRepo, "merge-base", "--is-ancestor", headSha, targetRef]).exitCode === 0) {
+    return result("reachable");
+  }
+  if (opts.skipGh) {
+    return result("unmerged", { reason: `HEAD ${headSha.slice(0, 7)} is not an ancestor of ${targetRef} (gh check skipped)` });
+  }
+
+  let prs = opts.mergedPrCache?.get(primaryRepo);
+  if (prs === undefined) {
+    const gh = env.run(["gh", "pr", "list", "--state", "merged", "--limit", "100", "--json", "number,url,headRefOid,mergeCommit"], { cwd: primaryRepo });
+    prs = gh.exitCode === 0 ? safeJson<MergedPrEntry[]>(gh.stdout) : null;
+    opts.mergedPrCache?.set(primaryRepo, prs);
+  }
+  if (!prs) return result("unknown", { reason: `HEAD ${headSha.slice(0, 7)} is not an ancestor of ${targetRef} and gh PR query failed` });
+
+  const match = prs.find((pr) => pr.headRefOid === headSha);
+  if (!match) return result("unmerged", { reason: `HEAD ${headSha.slice(0, 7)} is not an ancestor of ${targetRef} and matches no merged PR head SHA` });
+
+  const mergeSha = match.mergeCommit?.oid ?? null;
+  if (!mergeSha) return result("unknown", { pr_number: match.number, pr_url: match.url, reason: `merged PR #${match.number} has no merge commit SHA` });
+
+  const merged = env.run(["git", "-C", primaryRepo, "merge-base", "--is-ancestor", mergeSha, targetRef]).exitCode === 0;
+  return merged
+    ? result("merged_pr", { pr_number: match.number, pr_url: match.url, merge_commit_sha: mergeSha })
+    : result("unmerged", { pr_number: match.number, pr_url: match.url, merge_commit_sha: mergeSha, reason: `merged PR #${match.number} merge commit ${mergeSha.slice(0, 7)} is not reachable from ${targetRef}` });
+}
+
+export function auditWorktree(
+  primaryRepo: string,
+  entry: WorktreeEntry,
+  panes: HerdrPane[],
+  handleByPaneId: Map<string, string>,
+  targetRef: string,
+  env: StaffEnv,
+  opts: {
+    skipGh?: boolean;
+    mergedPrCache?: Map<string, MergedPrEntry[] | null>;
+    chiefPaneIds?: Set<string>;
+    keepBranches?: Set<string>;
+  } = {},
+): AuditedWorktree {
+  const exists = existsSync(entry.path);
+  let dirty = false;
+  let statusEntries: string[] = [];
+  if (exists) {
+    const st = env.run(["git", "-C", entry.path, "status", "--porcelain"]);
+    if (st.exitCode === 0) {
+      statusEntries = st.stdout.split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
+      dirty = statusEntries.length > 0;
+    } else {
+      dirty = true;
+      statusEntries = [`<git status failed: exit ${st.exitCode}>`];
+    }
+  }
+
+  const occupants = findWorktreeOccupants(entry.path, panes, handleByPaneId);
+  const reachability = checkMergeReachability(primaryRepo, entry.head_sha, targetRef, env, opts);
+  const chiefPanes = opts.chiefPaneIds ?? new Set<string>();
+  const blockers: string[] = [];
+  let isProtected = false;
+
+  if (entry.branch && opts.keepBranches?.has(entry.branch)) { isProtected = true; blockers.push(`pinned branch: ${entry.branch}`); }
+  if (occupants.some((o) => chiefPanes.has(o.pane_id))) { isProtected = true; blockers.push("occupied by Chief"); }
+  if (!exists) blockers.push("checkout directory already missing (pane-only cleanup if occupied)");
+  if (dirty) blockers.push(`worktree has ${statusEntries.length} uncommitted change(s)`);
+  for (const o of occupants) {
+    if (isBusyStatus(o.agent_status ?? undefined)) { isProtected = true; blockers.push(`occupant pane ${o.pane_id} is ${o.agent_status}`); }
+    else blockers.push(`occupied by pane ${o.pane_id}${o.handle ? ` (${o.handle})` : ""}`);
+  }
+  const merged = reachability.status === "reachable" || reachability.status === "merged_pr";
+  if (!merged) blockers.push(reachability.reason ?? `HEAD is ${reachability.status} relative to ${targetRef}`);
+
+  return {
+    ...entry, primary_repo: primaryRepo, exists, dirty, status_entries: statusEntries,
+    occupants, reachability,
+    eligibility: {
+      protected: isProtected,
+      candidate_remove: exists && !isProtected && !dirty && occupants.length === 0 && merged,
+      blockers,
+    },
+  };
+}
