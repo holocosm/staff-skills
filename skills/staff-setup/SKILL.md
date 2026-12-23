@@ -1,6 +1,6 @@
 ---
 name: staff-setup
-description: Verify required host tools and run a guided wizard to initialize, inspect, edit, or import ~/.moshi/chief/chief-staff.json for Chief of Staff skills.
+description: Designed for Moshi Chief — verify required host tools and run a guided wizard to initialize, inspect, edit, or import ~/.moshi/chief/chief-staff.json.
 ---
 
 Use the bundled `scripts/setup.ts` script (relative to this skill directory) for **all** reads, validations, and updates. Never hand-edit `~/.moshi/chief/chief-staff.json`.

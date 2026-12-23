@@ -1,8 +1,16 @@
 # staff-skills
 
-Agent-agnostic Chief of Staff skills for auditing and safely cleaning up idle Moshi/Herdr agent sessions, orphan panes, and merged linked Git worktrees. Compatible with `npx skills` and works across harnesses including `agy`, `omp`, and `copilot`.
+Agent-agnostic Chief of Staff skills designed for Moshi Chief to audit and safely clean up idle Moshi/Herdr agent sessions, orphan panes, and merged linked Git worktrees. Compatible with `npx skills` and works across harnesses including `agy`, `omp`, and `copilot`.
 
 ## Install
+
+Recommended (project-scoped inside Moshi Chief):
+
+```sh
+cd ~/.moshi/chief && npx skills add holocosm/staff-skills -p -s '*' -y
+```
+
+Or general install:
 
 ```sh
 npx skills add holocosm/staff-skills
