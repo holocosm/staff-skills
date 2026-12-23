@@ -43,7 +43,7 @@ mise x bun -- bun --no-env-file scripts/setup.ts --show
 
 Show the config file path and the user-friendly summary fields (`idle`, `target_ref`, `keep_handles`, `keep_projects`, `keep_branches`, `rotate_mb.agy`, `rotate_mb.omp`), then present this menu:
 
-1. Leave as is / finish → exit.
+1. Leave as is / finish → go to **P5**.
 2. Edit → go to **P4.M1**.
 3. Import from Chief memory and instructions → go to **P4.M2**.
 
@@ -90,3 +90,18 @@ Show the proposed changes in a **P3**-like user-friendly summary (before → aft
 
 - **Apply:** re-run the same `setup.ts --update ... --merge` command without `--dry-run`, report the result, and return to **P3**.
 - **Discard:** make no changes and return to **P3**.
+
+### P5 — Optional Chief memory pointer
+
+Keep `scripts/setup.ts` strictly scoped to `chief-staff.json` (never mutate `MEMORY.md` from the script).
+
+1. Check if Chief's `MEMORY.md` exists and whether it already references both `staff-cleanup` and `chief-staff.json` (avoid blindly reading unrelated content). If it already contains both, skip quietly and finish.
+2. Otherwise, ask for explicit confirmation (using the native interactive question tool when safe/available, else plain numbered Markdown) showing the **exact lines** that would be appended:
+
+```markdown
+## Staff Cleanup
+- Run `staff-cleanup` during periodic triage/cleanup to audit and safely tidy idle sessions and merged worktrees.
+- Treat `~/.moshi/chief/chief-staff.json` as the single source of truth for cleanup exclusions.
+```
+
+3. Only if confirmed, append those exact lines to `MEMORY.md` and finish. If declined, finish without modifying `MEMORY.md`.
