@@ -13,7 +13,7 @@ Tests live outside `skills/` so `npx skills` installs only runtime skill assets.
 ## Skills
 
 - **`staff-cleanup`** (`skills/staff-cleanup/`) — Audit live agent sessions, history sizes, idle shell panes, and linked Git worktrees (`audit.ts`), then safely close approved handles and remove verified merged worktrees (`clean.ts`).
-- **`staff-setup`** (`skills/staff-setup/`) — Verify required host tools (`mise`, `bun`, `moshi-hook`, `herdr`, `git`) and optional tools (`gh`, `tmux`), and idempotently initialize `~/.moshi/chief/chief-staff.json` (`setup.ts`).
+- **`staff-setup`** (`skills/staff-setup/`) — Verify required host tools (`mise`, `bun`, `moshi-hook`, `herdr`, `git`) and optional tools (`gh`, `tmux`), initialize `~/.moshi/chief/chief-staff.json`, and run a guided interactive wizard to inspect, edit, or safely import config rules (`setup.ts`).
 
 ## Runtime & Dependencies
 
@@ -68,7 +68,11 @@ mise x bun -- bun --no-env-file skills/staff-setup/scripts/setup.ts
 
 `skills/staff-setup/scripts/setup.ts`:
 
-- `--dry-run` — Check tools and report config status without writing.
+- `--dry-run` — Check tools or preview `--update`/`--set` diffs without writing to disk.
+- `--show` — Emit the current config JSON and human-friendly summary lines.
+- `--update '<json-patch>'` — Validate strictly and atomically apply a JSON patch (returns `config` and `diff`).
+- `--set key=value` — Repeatable key/value update flag (supports `rotate_mb.agy`, `rotate_mb.omp`, and comma-separated arrays).
+- `--merge` — Union and deduplicate array fields instead of replacing them during `--update`/`--set`.
 - `--config <path>` — Override config file path.
 
 ## Running Tests
