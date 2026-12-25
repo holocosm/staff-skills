@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { buildAuditReport } from "./audit";
 import {
-  agentHandle, agentHandleAliases, auditWorktree, defaultEnv, fetchAgents, fetchHerdrState,
+  agentHandle, auditWorktree, defaultEnv, fetchAgents, fetchHerdrState,
   loadChiefStaffConfig, normalizePath, parseWorktreePorcelain, resolvePrimaryRepo, safeJson,
   type MergedPrEntry, type StaffEnv,
 } from "./shared";
@@ -59,19 +59,32 @@ export function runCleanup(env: StaffEnv, options: CleanOptions): CleanReport {
   report.warnings.push(...initial.warnings);
 
   const approvedHandles: string[] = [];
+  const approvedPaneIds = new Set<string>();
+  const tidyTargets: string[] = [];
   for (const h of options.handles ?? []) {
-    const match = initial.agents.find((a) => agentHandleAliases(a.source, a.session_id).includes(h));
-    if (!match) { skip(h, "handle", "agent handle not found in live inventory"); continue; }
+    const exact = initial.agents.filter((a) => a.handle === h || (a.tidy_handle !== null && a.tidy_handle === h));
+    const matches = exact.length > 0
+      ? exact
+      : initial.agents.filter((a) => h.startsWith(`${a.source}:`) && a.handle.startsWith(h));
+    if (matches.length === 0) { skip(h, "handle", "agent handle not found in live inventory"); continue; }
+    if (matches.length > 1) {
+      skip(h, "handle", `ambiguous handle '${h}' matches ${matches.length} live agents: ${matches.map((m) => m.handle).join(", ")}`);
+      continue;
+    }
+    const match = matches[0]!;
     if (match.eligibility.protected) { skip(h, "handle", `protected: ${match.eligibility.blockers.join("; ")}`); continue; }
     if (!match.eligibility.candidate_close) { skip(h, "handle", match.eligibility.blockers.join("; ") || "not eligible for tidy closure"); continue; }
     approvedHandles.push(match.handle);
+    if (match.pane_id) approvedPaneIds.add(match.pane_id);
+    tidyTargets.push(match.tidy_handle ?? match.handle);
   }
+  const approvedFullHandles = new Set(approvedHandles);
 
   if (approvedHandles.length && !options.skipTidy) {
     if (dryRun) {
       report.closed_handles.push(...approvedHandles);
     } else {
-      const tidy = env.run(["moshi-hook", "chief", "tidy", "--idle", idle, "--confirm", ...approvedHandles]);
+      const tidy = env.run(["moshi-hook", "chief", "tidy", "--idle", idle, "--confirm", ...tidyTargets]);
       if (tidy.exitCode === 0) report.closed_handles.push(...approvedHandles);
       else for (const h of approvedHandles) skip(h, "handle", `moshi-hook chief tidy --confirm exited ${tidy.exitCode}: ${tidy.stderr.trim() || tidy.stdout.trim()}`);
     }
@@ -113,7 +126,9 @@ export function runCleanup(env: StaffEnv, options: CleanOptions): CleanReport {
     }
     if (audited.dirty) { skip(entry.path, "worktree", `dirty worktree (${audited.status_entries.length} uncommitted change(s))`); continue; }
 
-    const remaining = audited.occupants.filter((o) => !dryRun || !o.handle || !approvedHandles.includes(o.handle));
+    const remaining = audited.occupants.filter((o) =>
+      !dryRun || (!approvedPaneIds.has(o.pane_id) && (!o.handle || !approvedFullHandles.has(o.handle))),
+    );
     if (remaining.length) { skip(entry.path, "worktree", `still occupied by pane(s): ${remaining.map((o) => o.pane_id).join(", ")}`); continue; }
 
     if (audited.reachability.status !== "reachable" && audited.reachability.status !== "merged_pr") {
