@@ -67,6 +67,8 @@ function makeMockEnv(dir: string, fixtures: {
   agents?: unknown[];
   tasks?: { open: unknown[]; ended: unknown[] };
   tidy?: unknown[];
+  workspaces?: unknown[];
+  tabs?: unknown[];
   panes?: unknown[];
   ghPrs?: unknown[];
   onTidyConfirm?: (handles: string[]) => CommandResult;
@@ -89,8 +91,8 @@ function makeMockEnv(dir: string, fixtures: {
       if (cmd[2] === "tidy") return { exitCode: 0, stdout: JSON.stringify({ candidates: fixtures.tidy ?? [] }), stderr: "" };
     }
     if (cmd[0] === "herdr") {
-      if (cmd[1] === "workspace") return { exitCode: 0, stdout: JSON.stringify({ result: { workspaces: [] } }), stderr: "" };
-      if (cmd[1] === "tab") return { exitCode: 0, stdout: JSON.stringify({ result: { tabs: [] } }), stderr: "" };
+      if (cmd[1] === "workspace") return { exitCode: 0, stdout: JSON.stringify({ result: { workspaces: fixtures.workspaces ?? [] } }), stderr: "" };
+      if (cmd[1] === "tab") return { exitCode: 0, stdout: JSON.stringify({ result: { tabs: fixtures.tabs ?? [] } }), stderr: "" };
       if (cmd[1] === "pane") return { exitCode: 0, stdout: JSON.stringify({ result: { panes: fixtures.panes ?? [] } }), stderr: "" };
     }
     if (cmd[0] === "tmux") return { exitCode: 1, stdout: "", stderr: "no server running" };
@@ -140,13 +142,13 @@ describe("staff-cleanup audit", () => {
       const report = buildAuditReport(env, { skipFetch: true, skipGh: true });
       const byHandle = new Map(report.agents.map((a) => [a.handle, a]));
 
-      expect(byHandle.get("antigravity:chief001")?.eligibility.protected).toBe(true);
-      expect(byHandle.get("antigravity:work0001")?.eligibility.protected).toBe(true);
-      expect(byHandle.get("antigravity:compact1")?.eligibility.candidate_compact).toBe(true);
-      expect(byHandle.get("antigravity:rotate01")?.eligibility.candidate_rotate).toBe(true);
-      expect(byHandle.get("omp:omp00001")?.eligibility.candidate_rotate).toBe(true);
-      expect(byHandle.get("copilot:cop00001")?.history.status).toBe("unknown");
-      expect(byHandle.get("antigravity:close001")?.eligibility.candidate_close).toBe(true);
+      expect(byHandle.get("antigravity:chief001-0000-0000-0000-000000000000")?.eligibility.protected).toBe(true);
+      expect(byHandle.get("antigravity:work0001-0000-0000-0000-000000000000")?.eligibility.protected).toBe(true);
+      expect(byHandle.get("antigravity:compact1-0000-0000-0000-000000000000")?.eligibility.candidate_compact).toBe(true);
+      expect(byHandle.get("antigravity:rotate01-0000-0000-0000-000000000000")?.eligibility.candidate_rotate).toBe(true);
+      expect(byHandle.get("omp:omp00001-0000-0000-0000-000000000000")?.eligibility.candidate_rotate).toBe(true);
+      expect(byHandle.get("copilot:cop00001-0000-0000-0000-000000000000")?.history.status).toBe("unknown");
+      expect(byHandle.get("antigravity:close001-0000-0000-0000-000000000000")?.eligibility.candidate_close).toBe(true);
       expect(report.tasks.ended_count).toBe(1);
       expect("ended" in report.tasks).toBe(false);
     });
@@ -193,8 +195,17 @@ describe("staff-cleanup audit", () => {
       const full = buildAuditReport(env, { skipFetch: true, skipGh: true });
       const prod = formatProdAudit(full);
       expect(full.idle_threshold).toBe("15m");
-      expect(prod.close).toEqual([{ h: "antigravity:free0001", p: "free" }]);
-      expect(prod.keep).toEqual([["a", "pinned"], ["pinned-proj", "pinned"]]);
+      expect(prod.close).toEqual([{
+        h: "antigravity:free0001-0000-0000-0000-000000000000",
+        th: "antigravity:free0001",
+        p: "free",
+        pane: "w4:p1",
+        idle_s: 3600,
+      }]);
+      expect(prod.keep).toEqual([
+        { h: "antigravity:pinh0001-0000-0000-0000-000000000000", th: "antigravity:pinh0001", p: "a", pane: "w2:p1", idle_s: 3600, why: "pin:h" },
+        { h: "antigravity:pinp0001-0000-0000-0000-000000000000", th: "antigravity:pinp0001", p: "pinned-proj", pane: "w3:p1", idle_s: 3600, why: "pin:p" },
+      ]);
     });
   });
 
@@ -229,11 +240,255 @@ describe("staff-cleanup audit", () => {
       expect("compact" in prod).toBe(false);
       expect("rotate" in prod).toBe(false);
       expect(prod.close).toEqual([
-        { h: "antigravity:done0001", p: "done-proj", wt: merged.worktree, br: "feat/done" },
-        { wt: orphan.worktree, br: "feat/orphan" },
+        {
+          h: "antigravity:done0001-0000-0000-0000-000000000000",
+          th: "antigravity:done0001",
+          p: "done-proj",
+          pane: "w2:p1",
+          ws: "w2",
+          tab: "w2:t1",
+          idle_s: 3600,
+          wt: merged.worktree,
+          br: "feat/done",
+          clean: true,
+          occ: 0,
+          reach: "reachable",
+          br_del: "safe_d",
+        },
+        {
+          wt: orphan.worktree,
+          br: "feat/orphan",
+          clean: true,
+          occ: 0,
+          reach: "reachable",
+          br_del: "safe_d",
+        },
       ]);
-      expect(prod.shells).toEqual([{ pane: "w9:p1", cwd: "/tmp/shell-test" }]);
-      expect(prod.keep).toEqual([["chief", "chief"], ["unmerged-proj", "wt:unmerged"]]);
+      expect(prod.shells).toEqual([{ pane: "w9:p1", ws: "w9", tab: "w9:t1", cwd: "/tmp/shell-test" }]);
+      expect(prod.keep).toEqual([
+        { h: "antigravity:chief001-0000-0000-0000-000000000000", p: "chief", pane: "w1:p1", ws: "w1", tab: "w1:t1", why: "chief" },
+        {
+          h: "antigravity:idleunm1-0000-0000-0000-000000000000",
+          th: "antigravity:idleunm1",
+          p: "unmerged-proj",
+          pane: "w4:p1",
+          ws: "w4",
+          tab: "w4:t1",
+          idle_s: 3600,
+          wt: unmergedIdle.worktree,
+          br: "feat/unmerged",
+          why: "wt_blocked",
+          wt_why: "unmerged",
+        },
+      ]);
+    });
+  });
+
+  test("keeps UUIDv7 omp handles unambiguous, avoids cross-joining worktrees, and checks otherOccupants by pane/full handle", () => {
+    withTempDir((dir) => {
+      const wtA = initTempRepoWithWorktree(join(dir, "wtA"), { branch: "feat/supernova", mergedIntoMain: true });
+      const wtB = initTempRepoWithWorktree(join(dir, "wtB"), { branch: "feat/dispatcharr", mergedIntoMain: false });
+      const idA = "01a2aa35-9be3-755b-a333-6084940df797";
+      const idB = "01a2aa35-8cae-746e-9abf-3691f44d4639";
+      const idC = "01a2aa35-ab17-7000-8000-000000000001";
+
+      const { env } = makeMockEnv(dir, {
+        agents: [
+          { source: "omp", sessionId: idA, paneId: "w1Y:p4", tabId: "w1Y:t4", status: "done", project: "supernova", title: "Resume Nova TV" },
+          { source: "omp", sessionId: idB, paneId: "w25:p2", tabId: "w25:t2", status: "done", project: "ism-cloud", title: "Artificial Analysis MCP" },
+          { source: "omp", sessionId: idC, paneId: "w1Y:p5", tabId: "w1Y:t5", status: "idle", project: "feat-dispatcharr-logto-access", title: "Logto access review" },
+        ],
+        tasks: {
+          open: [{ id: "t9", handle: "omp:01a2aa35-ab17", sessionId: idC, state: "running" }],
+          ended: [],
+        },
+        tidy: [
+          { handle: "omp:01a2aa35-9be3", source: "omp", sessionId: idA, paneId: "w1Y:p4", idleSeconds: 2400 },
+          { handle: "omp:01a2aa35-8cae", source: "omp", sessionId: idB, paneId: "w25:p2", idleSeconds: 1800 },
+        ],
+        panes: [
+          // idA and idC occupy DIFFERENT panes of wtA; idB is in wtB
+          { pane_id: "w1Y:p4", workspace_id: "w1Y", tab_id: "w1Y:t4", agent: "omp", agent_status: "done", cwd: wtA.worktree },
+          { pane_id: "w1Y:p5", workspace_id: "w1Y", tab_id: "w1Y:t5", agent: "omp", agent_status: "idle", cwd: wtA.worktree },
+          { pane_id: "w25:p2", workspace_id: "w25", tab_id: "w25:t2", agent: "omp", agent_status: "done", cwd: wtB.worktree },
+        ],
+      });
+
+      const full = buildAuditReport(env, { repos: [wtA.primary, wtB.primary], skipFetch: true, skipGh: true });
+      const byId = new Map(full.agents.map((a) => [a.session_id, a]));
+      expect(byId.get(idA)?.handle).toBe(`omp:${idA}`);
+      expect(byId.get(idA)?.tidy_handle).toBe("omp:01a2aa35-9be3");
+      expect(byId.get(idB)?.handle).toBe(`omp:${idB}`);
+      expect(byId.get(idB)?.tidy_handle).toBe("omp:01a2aa35-8cae");
+      expect(byId.get(idC)?.handle).toBe(`omp:${idC}`);
+
+      // Open task on idC must NOT leak onto idA or idB
+      expect(byId.get(idA)?.open_tasks).toEqual([]);
+      expect(byId.get(idB)?.open_tasks).toEqual([]);
+      expect(byId.get(idC)?.open_tasks).toEqual(["t9"]);
+
+      const prod = formatProdAudit(full);
+      // wtA still has idC in w1Y:p5, so idA must NOT appear in close
+      expect(prod.close).toBeUndefined();
+      const keepA = prod.keep?.find((k) => k.h === `omp:${idA}`);
+      const keepB = prod.keep?.find((k) => k.h === `omp:${idB}`);
+      const keepC = prod.keep?.find((k) => k.h === `omp:${idC}`);
+      expect(keepA?.wt).toBe(wtA.worktree);
+      expect(keepA?.wt_why).toBe("occ:w1Y:p5");
+      expect(keepB?.wt).toBe(wtB.worktree);
+      expect(keepB?.wt_why).toBe("unmerged");
+      expect(keepC?.why).toContain("task:t9");
+    });
+  });
+
+  test("rejects 8-char UUIDv7 prefix matches in tasksForAgent and keep_handles", () => {
+    withTempDir((dir) => {
+      const idA = "01a2aa35-9be3-755b-a333-6084940df797";
+      const idB = "01a2aa35-8cae-746e-9abf-3691f44d4639";
+      const configPath = join(dir, "chief-staff.json");
+      writeFileSync(configPath, JSON.stringify({ keep_handles: ["omp:01a2aa35", "omp:01a2aa35-9be3"] }));
+
+      const { env } = makeMockEnv(dir, {
+        configPath,
+        agents: [
+          { source: "omp", sessionId: idA, paneId: "w1:p1", status: "done", project: "a" },
+          { source: "omp", sessionId: idB, paneId: "w2:p1", status: "done", project: "b" },
+        ],
+        tasks: {
+          open: [{ id: "t-short", handle: "omp:01a2aa35", state: "running" }],
+          ended: [],
+        },
+        tidy: [
+          { handle: "omp:01a2aa35-9be3", source: "omp", sessionId: idA, paneId: "w1:p1", idleSeconds: 3600 },
+          { handle: "omp:01a2aa35-8cae", source: "omp", sessionId: idB, paneId: "w2:p1", idleSeconds: 3600 },
+        ],
+      });
+
+      const report = buildAuditReport(env, { skipFetch: true, skipGh: true });
+      const byId = new Map(report.agents.map((a) => [a.session_id, a]));
+      expect(byId.get(idA)?.eligibility.protected).toBe(true);
+      expect(byId.get(idA)?.open_tasks).toEqual([]);
+      expect(byId.get(idB)?.eligibility.protected).toBe(false);
+      expect(byId.get(idB)?.eligibility.candidate_close).toBe(true);
+      expect(byId.get(idB)?.open_tasks).toEqual([]);
+    });
+  });
+
+  test("formatProdAudit emits complete single-command confirmation metadata", () => {
+    withTempDir((dir) => {
+      const squash = initTempRepoWithWorktree(join(dir, "squash"), { branch: "feat/squash", mergedIntoMain: false });
+      const squashHead = git(squash.worktree, "rev-parse", "HEAD");
+      writeFileSync(join(squash.primary, "squash.txt"), "squashed\n");
+      git(squash.primary, "add", "squash.txt");
+      git(squash.primary, "commit", "-m", "feat: squash merge (#42)");
+      git(squash.primary, "push", "origin", "main");
+      git(squash.primary, "fetch", "origin", "--prune");
+      const mergeSha = git(squash.primary, "rev-parse", "HEAD");
+
+      const unknownRepo = initTempRepoWithWorktree(join(dir, "unknown"), { branch: "feat/unknown", mergedIntoMain: false });
+      const ompSessionPath = join(dir, "omp-big.jsonl");
+      writeFileSync(ompSessionPath, Buffer.alloc(OMP_ROTATE_BYTES + 1));
+
+      const idClose = "01a2aa49-a47c-7779-ae66-d1905ad835fa";
+      const idCompact = "20864689-c401-414c-8383-d5bf98f41c43";
+      const idRotate = "01a2aa50-1111-7000-8000-000000000001";
+      const idKeep1 = "01a2aa51-1111-7000-8000-000000000001";
+      const idKeep2 = "01a2aa52-2222-7000-8000-000000000002";
+
+      const { env } = makeMockEnv(dir, {
+        agents: [
+          { source: "omp", sessionId: idClose, paneId: "w10:p1", tabId: "w10:t1", status: "done", project: "ism-host", title: "Validator probe" },
+          { source: "antigravity", sessionId: idCompact, paneId: "w11:p1", tabId: "w11:t1", status: "done", project: "ci-wins", title: "CI quick wins", contextRemaining: 22 },
+          { source: "omp", sessionId: idRotate, paneId: "w12:p1", tabId: "w12:t1", status: "idle", project: "big-omp", title: "Heavy session" },
+          { source: "omp", sessionId: idKeep1, paneId: "w13:p1", tabId: "w13:t1", status: "done", project: "agents-hub", title: "HTTP 400 audit" },
+          { source: "omp", sessionId: idKeep2, paneId: "w13:p2", tabId: "w13:t2", status: "working", project: "agents-hub", title: "Template sync" },
+        ],
+        tidy: [
+          { handle: "omp:01a2aa49-a47c", source: "omp", sessionId: idClose, paneId: "w10:p1", idleSeconds: 1860 },
+        ],
+        workspaces: [
+          { workspace_id: "w10", label: "ism-host", tab_count: 1, pane_count: 1 },
+          { workspace_id: "w99", label: "spare-shell", tab_count: 1, pane_count: 1 },
+        ],
+        tabs: [
+          { tab_id: "w10:t1", workspace_id: "w10", pane_count: 1 },
+          { tab_id: "w99:t1", workspace_id: "w99", pane_count: 1 },
+        ],
+        panes: [
+          { pane_id: "w10:p1", workspace_id: "w10", tab_id: "w10:t1", agent: "omp", agent_status: "done", cwd: squash.worktree },
+          { pane_id: "w11:p1", workspace_id: "w11", tab_id: "w11:t1", agent: "agy", agent_status: "done", cwd: "/tmp/ci" },
+          { pane_id: "w12:p1", workspace_id: "w12", tab_id: "w12:t1", agent: "omp", agent_status: "idle", cwd: "/tmp/big", agent_session: { agent: "omp", kind: "path", value: ompSessionPath } },
+          { pane_id: "w13:p1", workspace_id: "w13", tab_id: "w13:t1", agent: "omp", agent_status: "done", cwd: unknownRepo.worktree },
+          { pane_id: "w13:p2", workspace_id: "w13", tab_id: "w13:t2", agent: "omp", agent_status: "working", cwd: "/tmp/hub" },
+          { pane_id: "w99:p1", workspace_id: "w99", tab_id: "w99:t1", agent_status: "unknown", cwd: "/tmp/shell", foreground_cwd: "/tmp/shell/sub", terminal_title: "zsh" },
+        ],
+      });
+      const origRun = env.run;
+      env.run = (cmd, opts) => {
+        if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
+          if (opts?.cwd === squash.primary) {
+            return { exitCode: 0, stdout: JSON.stringify([{ number: 42, url: "https://github.com/org/repo/pull/42", headRefOid: squashHead, mergeCommit: { oid: mergeSha } }]), stderr: "" };
+          }
+          return { exitCode: 1, stdout: "", stderr: "gh offline" };
+        }
+        return origRun(cmd, opts);
+      };
+
+      const prod = formatProdAudit(buildAuditReport(env, { repos: [squash.primary, unknownRepo.primary], skipFetch: true }));
+      expect(prod.close).toEqual([{
+        h: `omp:${idClose}`,
+        th: "omp:01a2aa49-a47c",
+        p: "ism-host",
+        t: "Validator probe",
+        pane: "w10:p1",
+        ws: "w10",
+        tab: "w10:t1",
+        idle_s: 1860,
+        wt: squash.worktree,
+        br: "feat/squash",
+        clean: true,
+        occ: 0,
+        reach: "merged_pr",
+        pr: 42,
+        br_del: "squash_caveat",
+      }]);
+      expect(prod.compact).toEqual([{
+        h: `antigravity:${idCompact}`,
+        p: "ci-wins",
+        t: "CI quick wins",
+        pane: "w11:p1",
+        ws: "w11",
+        tab: "w11:t1",
+        ctx: 22,
+      }]);
+      expect(prod.rotate).toEqual([{
+        h: `omp:${idRotate}`,
+        p: "big-omp",
+        t: "Heavy session",
+        pane: "w12:p1",
+        ws: "w12",
+        tab: "w12:t1",
+        kind: "omp",
+        mb: 20,
+        max_mb: 20,
+      }]);
+      expect(prod.shells).toEqual([{
+        pane: "w99:p1",
+        ws: "w99",
+        tab: "w99:t1",
+        ws_label: "spare-shell",
+        cwd: "/tmp/shell",
+        fg_cwd: "/tmp/shell/sub",
+        title: "zsh",
+        closes_tab: true,
+        closes_ws: true,
+      }]);
+      const k1 = prod.keep?.find((k) => k.h === `omp:${idKeep1}`);
+      const k2 = prod.keep?.find((k) => k.h === `omp:${idKeep2}`);
+      expect(k1?.t).toBe("HTTP 400 audit");
+      expect(k1?.wt_why).toBe("reach_unknown");
+      expect(k2?.t).toBe("Template sync");
+      expect(k2?.why).toBe("working");
     });
   });
 });
@@ -288,13 +543,70 @@ describe("staff-cleanup clean", () => {
       });
 
       expect(report.skipped).toEqual([]);
-      expect(report.closed_handles).toEqual(["antigravity:idle0001"]);
+      expect(report.closed_handles).toEqual(["antigravity:idle0001-0000-0000-0000-000000000000"]);
       expect(report.removed_worktrees).toEqual([worktree]);
       expect(report.deleted_branches).toEqual([branch]);
       expect(report.pruned_trust_paths).toEqual([]);
       expect(existsSync(worktree)).toBe(false);
       expect(calls).toContainEqual(["moshi-hook", "chief", "tidy", "--idle", "1m", "--confirm", "antigravity:idle0001"]);
       expect(calls.some((c) => c.includes("--force") || c.includes("-D"))).toBe(false);
+    });
+  });
+
+  test("refuses ambiguous UUIDv7 handle prefixes, forwards exact tidy_handle, and preserves unapproved siblings in --dry-run", () => {
+    withTempDir((dir) => {
+      const { worktree } = initTempRepoWithWorktree(dir, { branch: "feat/shared", mergedIntoMain: true });
+      const idA = "01a2aa35-9be3-755b-a333-6084940df797";
+      const idB = "01a2aa35-8cae-746e-9abf-3691f44d4639";
+
+      const { env, calls } = makeMockEnv(dir, {
+        agents: [
+          { source: "omp", sessionId: idA, paneId: "w1:p1", status: "done" },
+          { source: "omp", sessionId: idB, paneId: "w1:p2", status: "done" },
+        ],
+        tidy: [
+          { handle: "omp:01a2aa35-9be3", source: "omp", sessionId: idA, paneId: "w1:p1", idleSeconds: 3600 },
+          { handle: "omp:01a2aa35-8cae", source: "omp", sessionId: idB, paneId: "w1:p2", idleSeconds: 3600 },
+        ],
+        panes: [
+          { pane_id: "w1:p1", workspace_id: "w1", tab_id: "w1:t1", agent: "omp", agent_status: "done", cwd: worktree },
+          { pane_id: "w1:p2", workspace_id: "w1", tab_id: "w1:t2", agent: "omp", agent_status: "done", cwd: worktree },
+        ],
+      });
+
+      // 1. Ambiguous 8-char prefix must be rejected without calling tidy --confirm
+      const ambiguous = runCleanup(env, { handles: ["omp:01a2aa35"], skipGh: true, skipFetch: true });
+      expect(ambiguous.closed_handles).toEqual([]);
+      expect(ambiguous.skipped[0]?.reason).toMatch(/ambiguous/i);
+      expect(calls.some((c) => c.includes("--confirm"))).toBe(false);
+
+      // 2. Dry-run approving only idA must keep worktree because sibling idB still occupies w1:p2
+      const dry = runCleanup(env, {
+        handles: [`omp:${idA}`], worktrees: [worktree], dryRun: true, skipGh: true, skipFetch: true,
+      });
+      expect(dry.closed_handles).toEqual([`omp:${idA}`]);
+      expect(dry.removed_worktrees).toEqual([]);
+      expect(dry.skipped.some((s) => s.kind === "worktree" && s.reason.includes("w1:p2"))).toBe(true);
+
+      // 3. Live run passes exact tidy_handle (omp:01a2aa35-9be3), never 8-char omp:01a2aa35
+      calls.length = 0;
+      const live = runCleanup(env, { handles: [`omp:${idA}`], skipGh: true, skipFetch: true });
+      expect(live.closed_handles).toEqual([`omp:${idA}`]);
+      expect(calls).toContainEqual(["moshi-hook", "chief", "tidy", "--idle", "30m", "--confirm", "omp:01a2aa35-9be3"]);
+    });
+  });
+
+  test("clean.ts forwards full handle to tidy --confirm when tidy_handle is absent", () => {
+    withTempDir((dir) => {
+      const idA = "01a2aa49-a47c-7779-ae66-d1905ad835fa";
+      const { env, calls } = makeMockEnv(dir, {
+        agents: [{ source: "omp", sessionId: idA, paneId: "w5:p1", status: "done" }],
+        tidy: [{ paneId: "w5:p1", sessionId: idA, idleSeconds: 3600 }],
+      });
+
+      const report = runCleanup(env, { handles: [`omp:${idA}`], skipGh: true, skipFetch: true });
+      expect(report.closed_handles).toEqual([`omp:${idA}`]);
+      expect(calls).toContainEqual(["moshi-hook", "chief", "tidy", "--idle", "30m", "--confirm", `omp:${idA}`]);
     });
   });
 });

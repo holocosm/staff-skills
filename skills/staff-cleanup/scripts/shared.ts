@@ -61,7 +61,9 @@ export interface RawTaskItem {
 }
 
 export interface RawTidyCandidate {
-  handle: string;
+  handle?: string;
+  source?: string;
+  sessionId?: string;
   paneId?: string;
   tabId?: string;
   project?: string;
@@ -124,6 +126,7 @@ export interface AgentEligibility {
 
 export interface AuditedAgent {
   handle: string;
+  tidy_handle: string | null;
   source: string;
   session_id: string;
   pane_id: string | null;
@@ -246,11 +249,27 @@ export function loadChiefStaffConfig(configPath: string | undefined, warnings: s
   };
 }
 
-export const agentHandle = (source: string, sessionId: string) => `${source}:${sessionId.slice(0, 8)}`;
+const UUID_V7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-export function agentHandleAliases(source: string, sessionId: string): string[] {
-  const out = new Set([`${source}:${sessionId}`, `${source}:${sessionId.slice(0, 8)}`]);
-  if (sessionId.length >= 13) out.add(`${source}:${sessionId.slice(0, 13)}`);
+export const isUuidV7 = (sessionId: string) => UUID_V7_RE.test(sessionId);
+
+/** Canonical, collision-free agent handle using the full session ID. */
+export const agentHandle = (source: string, sessionId: string) => `${source}:${sessionId}`;
+
+/**
+ * Exact, collision-safe aliases for matching an agent handle.
+ * Never includes the 8-char timestamp prefix of a UUIDv7 session (e.g. omp),
+ * which collides across sessions created within the same ~65.5s window.
+ */
+export function agentHandleAliases(source: string, sessionId: string, tidyHandle?: string | null): string[] {
+  const out = new Set([`${source}:${sessionId}`]);
+  if (tidyHandle) out.add(tidyHandle);
+  if (isUuidV7(sessionId)) {
+    if (sessionId.length >= 13) out.add(`${source}:${sessionId.slice(0, 13)}`);
+  } else {
+    out.add(`${source}:${sessionId.slice(0, 8)}`);
+    if (sessionId.length >= 13) out.add(`${source}:${sessionId.slice(0, 13)}`);
+  }
   return [...out];
 }
 
