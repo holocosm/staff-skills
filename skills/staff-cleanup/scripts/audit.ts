@@ -2,12 +2,12 @@ import { statSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
-  agentHandle, agentHandleAliases, auditWorktree,
+  agentHandle, agentHandleAliases, auditAgyHistory, auditWorktree,
   COMPACT_CONTEXT_REMAINING_MAX, defaultEnv,
   fetchAgents, fetchHerdrState, fetchTasks, fetchTidyPreview, hasSessionId,
   isBusyStatus, isFinishedAgentStatus,
   loadChiefStaffConfig, normalizePath, parseWorktreePorcelain, pathContains, resolvePrimaryRepo,
-  type AuditedAgent, type AuditedWorktree, type HerdrPane, type HerdrTab, type HerdrWorkspace,
+  type AgyHistoryAudit, type AuditedAgent, type AuditedWorktree, type HerdrPane, type HerdrTab, type HerdrWorkspace,
   type HistoryInfo, type MergedPrEntry, type RawAgentItem, type RawTaskItem, type RawTidyCandidate,
   type StaffEnv,
 } from "./shared";
@@ -21,7 +21,7 @@ export interface IdleShellPane {
 }
 export interface AuditOptions {
   idle?: string; targetRef?: string; repos?: string[]; configPath?: string;
-  skipGh?: boolean; skipFetch?: boolean;
+  skipGh?: boolean; skipFetch?: boolean; skipAgyHistory?: boolean;
 }
 export interface AuditReport {
   generated_at: string; idle_threshold: string; target_ref: string; warnings: string[];
@@ -35,6 +35,7 @@ export interface AuditReport {
     herdr_tabs: HerdrTab[]; idle_shell_panes: IdleShellPane[];
   };
   worktrees: AuditedWorktree[];
+  agy_history?: AgyHistoryAudit;
   summary: {
     agent_count: number; candidate_close_handles: string[]; candidate_compact_handles: string[];
     candidate_rotate_handles: string[]; idle_shell_pane_ids: string[];
@@ -280,6 +281,8 @@ export function buildAuditReport(env: StaffEnv, options: AuditOptions = {}): Aud
       };
     });
 
+  const agyHistory = options.skipAgyHistory ? null : auditAgyHistory(env, cfg.agy_history, warnings);
+
   return {
     generated_at: new Date(env.nowMs ?? Date.now()).toISOString(),
     idle_threshold: idle, target_ref: targetRef, warnings,
@@ -291,6 +294,7 @@ export function buildAuditReport(env: StaffEnv, options: AuditOptions = {}): Aud
       herdr_tabs: herdr.tabs, idle_shell_panes: idleShellPanes,
     },
     worktrees,
+    ...(agyHistory ? { agy_history: agyHistory } : {}),
     summary: {
       agent_count: agents.length,
       candidate_close_handles: agents.filter((a) => a.eligibility.candidate_close).map((a) => a.handle),
@@ -398,6 +402,7 @@ export interface ProdAuditReport {
   rotate?: Array<ProdAuditAgentMeta & { kind: "agy" | "omp"; mb: number; max_mb: number }>;
   close?: ProdAuditCloseEntry[];
   shells?: ProdAuditShellEntry[];
+  agy_history?: AgyHistoryAudit;
   keep?: ProdAuditKeepEntry[];
 }
 
@@ -550,6 +555,9 @@ export function formatProdAudit(report: AuditReport): ProdAuditReport {
   if (rotate.length) out.rotate = rotate;
   if (close.length) out.close = close;
   if (shells.length) out.shells = shells;
+  if (report.agy_history && report.agy_history.matched_main + report.agy_history.matched_subagents > 0) {
+    out.agy_history = report.agy_history;
+  }
   if (keep.length) out.keep = keep;
   return out;
 }
@@ -565,18 +573,19 @@ if (import.meta.main) {
         repo: { type: "string", multiple: true, default: [] },
         "skip-gh": { type: "boolean", default: false },
         "skip-fetch": { type: "boolean", default: false },
+        "skip-agy-history": { type: "boolean", default: false },
         full: { type: "boolean", default: false },
         pretty: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
     });
     if (values.help) {
-      console.log("Usage: mise x bun -- bun --no-env-file audit.ts [--idle 30m] [--target origin/main] [--config <path>] [--repo <path>...] [--skip-gh] [--skip-fetch] [--full] [--pretty]");
+      console.log("Usage: mise x bun -- bun --no-env-file audit.ts [--idle 30m] [--target origin/main] [--config <path>] [--repo <path>...] [--skip-gh] [--skip-fetch] [--skip-agy-history] [--full] [--pretty]");
       process.exit(0);
     }
     const report = buildAuditReport(defaultEnv(), {
       idle: values.idle, targetRef: values.target, configPath: values.config, repos: values.repo,
-      skipGh: values["skip-gh"], skipFetch: values["skip-fetch"],
+      skipGh: values["skip-gh"], skipFetch: values["skip-fetch"], skipAgyHistory: values["skip-agy-history"],
     });
     const payload = values.full ? report : formatProdAudit(report);
     console.log(values.pretty ? JSON.stringify(payload, null, 2) : JSON.stringify(payload));

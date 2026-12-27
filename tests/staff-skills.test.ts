@@ -5,8 +5,11 @@ import { buildAuditReport, formatProdAudit } from "../skills/staff-cleanup/scrip
 import { runCleanup } from "../skills/staff-cleanup/scripts/clean";
 import {
   AGY_ROTATE_BYTES,
+  DEFAULT_CHIEF_STAFF_CONFIG,
   defaultCommandRunner,
+  loadChiefStaffConfig,
   OMP_ROTATE_BYTES,
+  parseAgyCleanOutput,
   type CommandResult,
   type StaffEnv,
 } from "../skills/staff-cleanup/scripts/shared";
@@ -71,6 +74,9 @@ function makeMockEnv(dir: string, fixtures: {
   tabs?: unknown[];
   panes?: unknown[];
   ghPrs?: unknown[];
+  hasAgy?: boolean;
+  agyDryRun?: CommandResult;
+  agyExec?: CommandResult;
   onTidyConfirm?: (handles: string[]) => CommandResult;
   configPath?: string;
 } = {}) {
@@ -95,6 +101,12 @@ function makeMockEnv(dir: string, fixtures: {
       if (cmd[1] === "tab") return { exitCode: 0, stdout: JSON.stringify({ result: { tabs: fixtures.tabs ?? [] } }), stderr: "" };
       if (cmd[1] === "pane") return { exitCode: 0, stdout: JSON.stringify({ result: { panes: fixtures.panes ?? [] } }), stderr: "" };
     }
+    if (cmd[0] === "agy" && cmd[1] === "conversations" && cmd[2] === "clean") {
+      if (cmd.includes("--dry-run")) {
+        return fixtures.agyDryRun ?? { exitCode: 0, stdout: "No conversations matched.\n", stderr: "" };
+      }
+      return fixtures.agyExec ?? { exitCode: 0, stdout: "", stderr: "" };
+    }
     if (cmd[0] === "tmux") return { exitCode: 1, stdout: "", stderr: "no server running" };
     if (cmd[0] === "ps") return { exitCode: 0, stdout: "PID PPID ELAPSED ARGS\n", stderr: "" };
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") return { exitCode: 0, stdout: JSON.stringify(fixtures.ghPrs ?? []), stderr: "" };
@@ -103,7 +115,8 @@ function makeMockEnv(dir: string, fixtures: {
   };
 
   const env: StaffEnv = {
-    homeDir: dir, run, nowMs: Date.parse("2026-12-23T12:00:00Z"),
+    homeDir: dir, run, hasBinary: (name) => (name === "agy" ? (fixtures.hasAgy ?? false) : true),
+    nowMs: Date.parse("2026-12-23T12:00:00Z"),
     configPath: fixtures.configPath ?? join(dir, "chief-staff.json"),
     agyConversationsDir: convDir, agySettingsPath: settingsPath,
   };
@@ -835,6 +848,7 @@ describe("staff-setup", () => {
         keep_projects: ["alpha"],
         keep_branches: ["release/v1"],
         rotate_mb: { agy: 30, omp: 15 },
+        agy_history: { older_than: "24h", keep_recent: 15 },
       };
       mkdirSync(join(dir, "chief"), { recursive: true });
       writeFileSync(configPath, JSON.stringify(custom, null, 2));
@@ -845,6 +859,7 @@ describe("staff-setup", () => {
       expect(present.summary.some((line) => line.includes("45m"))).toBe(true);
       expect(present.summary.some((line) => line.includes("origin/develop"))).toBe(true);
       expect(present.summary.some((line) => line.includes("alpha"))).toBe(true);
+      expect(present.summary.some((line) => line.includes("older_than=24h"))).toBe(true);
     });
   });
 
@@ -956,6 +971,249 @@ describe("staff-setup", () => {
 
       const badRes = runCli(["--update", "{not-json}"]);
       expect(badRes.exitCode).not.toBe(0);
+    });
+  });
+
+  test("supports agy_history validation, disable via null/false, and CLI --set overrides", () => {
+    withTempDir((dir) => {
+      const configPath = join(dir, "chief", "chief-staff.json");
+      const script = resolve(import.meta.dir, "../skills/staff-setup/scripts/setup.ts");
+      const runCli = (args: string[]) => defaultCommandRunner(["bun", "--no-env-file", script, "--config", configPath, ...args]);
+
+      expect(() => updateConfig({ configPath, patch: { agy_history: { older_than: "soon" } } })).toThrow(/older_than/i);
+      expect(() => updateConfig({ configPath, patch: { agy_history: { keep_recent: -1 } } })).toThrow(/keep_recent/i);
+      expect(() => updateConfig({ configPath, patch: { agy_history: { extra: true } } })).toThrow(/agy_history\.extra/i);
+      expect(() => updateConfig({ configPath, patch: { agy_history: "7d" } })).toThrow(/agy_history/i);
+
+      const created = runCli([]);
+      expect(created.exitCode).toBe(0);
+
+      const setRes = runCli(["--set", "agy_history.older_than=24h", "--set", "agy_history.keep_recent=15"]);
+      expect(setRes.exitCode).toBe(0);
+      const setPayload = JSON.parse(setRes.stdout.trim());
+      expect(setPayload.config.agy_history).toEqual({ older_than: "24h", keep_recent: 15 });
+
+      const disabledByFalse = updateConfig({ configPath, patch: { agy_history: false } });
+      expect(disabledByFalse.config.agy_history).toBeNull();
+      expect(showConfig({ configPath }).summary.some((line) => line.includes("agy_history: disabled"))).toBe(true);
+
+      const reenabled = runCli(["--set", "agy_history.older_than=2w"]);
+      expect(reenabled.exitCode).toBe(0);
+      expect(JSON.parse(reenabled.stdout.trim()).config.agy_history).toEqual({ older_than: "2w", keep_recent: 20 });
+
+      const disabledCli = runCli(["--set", "agy_history=null"]);
+      expect(disabledCli.exitCode).toBe(0);
+      expect(JSON.parse(disabledCli.stdout.trim()).config.agy_history).toBeNull();
+    });
+  });
+});
+
+describe("agy_history parsing, audit, and opt-in cleanup", () => {
+  test("parseAgyCleanOutput parses main+subagent and flat formats across KB/MB/GB and ignores zero matches", () => {
+    expect(parseAgyCleanOutput(
+      "Matched 3 main conversation(s) and 12 subagent(s) to delete (45.6 MB on disk):\n  ID  SIZE\n",
+    )).toEqual({ matched_main: 3, matched_subagents: 12, reclaim_mb: 45.6 });
+
+    expect(parseAgyCleanOutput(
+      "Matched 19 conversation(s) to delete (79.8 MB on disk):\n  ID  SIZE\n",
+    )).toEqual({ matched_main: 19, matched_subagents: 0, reclaim_mb: 79.8 });
+
+    expect(parseAgyCleanOutput(
+      "Matched 2 conversation(s) to delete (512 KB on disk):\n",
+    )).toEqual({ matched_main: 2, matched_subagents: 0, reclaim_mb: 0.512 });
+
+    expect(parseAgyCleanOutput(
+      "Matched 1 main conversation(s) and 4 subagent(s) to delete (1.5 GB on disk):\n",
+    )).toEqual({ matched_main: 1, matched_subagents: 4, reclaim_mb: 1500 });
+
+    expect(parseAgyCleanOutput("No conversations matched.\n")).toBeNull();
+    expect(parseAgyCleanOutput("Matched 0 conversation(s) to delete (0.0 MB on disk):\n")).toBeNull();
+    expect(parseAgyCleanOutput("Matched 0 main conversation(s) and 0 subagent(s) to delete (0.0 MB on disk):\n")).toBeNull();
+    expect(parseAgyCleanOutput("")).toBeNull();
+  });
+
+  test("loadChiefStaffConfig applies defaults, overrides, disable flags, and warnings on invalid agy_history", () => {
+    withTempDir((dir) => {
+      const missingPath = join(dir, "missing.json");
+      const warnMissing: string[] = [];
+      expect(loadChiefStaffConfig(missingPath, warnMissing).agy_history).toEqual(DEFAULT_CHIEF_STAFF_CONFIG.agy_history);
+      expect(warnMissing).toEqual([]);
+
+      const customPath = join(dir, "custom.json");
+      writeFileSync(customPath, JSON.stringify({ agy_history: { older_than: "24h", keep_recent: 15 } }));
+      const warnCustom: string[] = [];
+      expect(loadChiefStaffConfig(customPath, warnCustom).agy_history).toEqual({ older_than: "24h", keep_recent: 15 });
+      expect(warnCustom).toEqual([]);
+
+      const nullPath = join(dir, "null.json");
+      writeFileSync(nullPath, JSON.stringify({ agy_history: null }));
+      expect(loadChiefStaffConfig(nullPath, []).agy_history).toBeNull();
+
+      const falsePath = join(dir, "false.json");
+      writeFileSync(falsePath, JSON.stringify({ agy_history: false }));
+      expect(loadChiefStaffConfig(falsePath, []).agy_history).toBeNull();
+
+      const badPath = join(dir, "bad.json");
+      writeFileSync(badPath, JSON.stringify({ agy_history: { older_than: "invalid", keep_recent: -3 } }));
+      const warnBad: string[] = [];
+      expect(loadChiefStaffConfig(badPath, warnBad).agy_history).toEqual({ older_than: "7d", keep_recent: 20 });
+      expect(warnBad).toHaveLength(2);
+    });
+  });
+
+  test("audit.ts runs read-only dry-run and includes agy_history only when matched > 0", () => {
+    withTempDir((dir) => {
+      const configPath = join(dir, "chief-staff.json");
+      writeFileSync(configPath, JSON.stringify({ agy_history: { older_than: "24h", keep_recent: 15 } }));
+
+      const matched = makeMockEnv(dir, {
+        configPath,
+        hasAgy: true,
+        agyDryRun: {
+          exitCode: 0,
+          stdout: "Matched 2 main conversation(s) and 5 subagent(s) to delete (12.4 MB on disk):\n  id-1  10 MB\n",
+          stderr: "",
+        },
+      });
+      const fullMatched = buildAuditReport(matched.env, { skipFetch: true, skipGh: true });
+      const prodMatched = formatProdAudit(fullMatched);
+      expect(fullMatched.agy_history).toEqual({
+        older_than: "24h",
+        keep_recent: 15,
+        matched_main: 2,
+        matched_subagents: 5,
+        reclaim_mb: 12.4,
+      });
+      expect(prodMatched.agy_history).toEqual(fullMatched.agy_history);
+      expect(matched.calls).toContainEqual([
+        "agy", "conversations", "clean", "--older-than", "24h", "--keep-recent", "15", "--dry-run",
+      ]);
+      expect(matched.calls.some((c) => c[0] === "agy" && (c.includes("--yes") || c.includes("-y")))).toBe(false);
+
+      // Zero matches -> omitted
+      const empty = makeMockEnv(dir, { configPath, hasAgy: true });
+      expect("agy_history" in formatProdAudit(buildAuditReport(empty.env, { skipFetch: true, skipGh: true }))).toBe(false);
+
+      // Skipped via option -> agy never called
+      const skipped = makeMockEnv(dir, { configPath, hasAgy: true, agyDryRun: { exitCode: 0, stdout: "Matched 4 conversation(s) to delete (8.0 MB on disk):\n", stderr: "" } });
+      expect("agy_history" in formatProdAudit(buildAuditReport(skipped.env, { skipFetch: true, skipGh: true, skipAgyHistory: true }))).toBe(false);
+      expect(skipped.calls.some((c) => c[0] === "agy")).toBe(false);
+
+      // Missing binary -> gracefully omitted without warning
+      const missing = makeMockEnv(dir, { configPath, hasAgy: false });
+      const missingReport = buildAuditReport(missing.env, { skipFetch: true, skipGh: true });
+      expect("agy_history" in missingReport).toBe(false);
+      expect(missingReport.warnings).toEqual([]);
+      expect(missing.calls.some((c) => c[0] === "agy")).toBe(false);
+
+      // Exit 127 -> gracefully omitted without warning
+      const notFound = makeMockEnv(dir, { configPath, hasAgy: true, agyDryRun: { exitCode: 127, stdout: "", stderr: "not found" } });
+      const notFoundReport = buildAuditReport(notFound.env, { skipFetch: true, skipGh: true });
+      expect("agy_history" in notFoundReport).toBe(false);
+      expect(notFoundReport.warnings).toEqual([]);
+
+      // Disabled via config -> agy never called
+      const disabledPath = join(dir, "disabled.json");
+      writeFileSync(disabledPath, JSON.stringify({ agy_history: null }));
+      const disabled = makeMockEnv(dir, { configPath: disabledPath, hasAgy: true });
+      const disabledReport = buildAuditReport(disabled.env, { skipFetch: true, skipGh: true });
+      expect("agy_history" in disabledReport).toBe(false);
+      expect(disabled.calls.some((c) => c[0] === "agy")).toBe(false);
+    });
+  });
+
+  test("clean.ts never touches agy history without --clean-agy-history and enforces dry-run + safety floor", () => {
+    withTempDir((dir) => {
+      const configPath = join(dir, "chief-staff.json");
+      writeFileSync(configPath, JSON.stringify({ agy_history: { older_than: "7d", keep_recent: 3 } }));
+
+      const agents = [
+        { source: "antigravity", sessionId: "agy00001-0000-0000-0000-000000000000", paneId: "w1:p1", status: "working" },
+        { source: "agy", sessionId: "agy00002-0000-0000-0000-000000000000", paneId: "w2:p1", status: "idle" },
+        { source: "antigravity", sessionId: "agy00003-0000-0000-0000-000000000000", paneId: "w3:p1", status: "done" },
+        { source: "omp", sessionId: "omp00001-0000-0000-0000-000000000000", paneId: "w4:p1", status: "idle" },
+      ];
+      const dryRunOut = {
+        exitCode: 0,
+        stdout: "Matched 4 main conversation(s) and 1 subagent(s) to delete (22.5 MB on disk):\n",
+        stderr: "",
+      };
+
+      // 1. Standing cleanup without --clean-agy-history never invokes agy at all.
+      const standing = makeMockEnv(dir, { configPath, hasAgy: true, agents, agyDryRun: dryRunOut });
+      const standingReport = runCleanup(standing.env, { skipGh: true, skipFetch: true });
+      expect(standingReport.agy_history_cleaned).toBeNull();
+      expect(standing.calls.some((c) => c[0] === "agy")).toBe(false);
+
+      // 2. --clean-agy-history --dry-run enforces safety floor max(3, 3 + 5) = 8 and never passes --yes.
+      const dry = makeMockEnv(dir, { configPath, hasAgy: true, agents, agyDryRun: dryRunOut });
+      const dryReport = runCleanup(dry.env, { cleanAgyHistory: true, dryRun: true, skipGh: true, skipFetch: true });
+      expect(dryReport.agy_history_cleaned).toEqual({
+        dry_run: true,
+        older_than: "7d",
+        keep_recent: 8,
+        configured_keep_recent: 3,
+        live_agy_agents: 3,
+        safety_floor: 8,
+        matched_main: 4,
+        matched_subagents: 1,
+        reclaim_mb: 22.5,
+        executed: false,
+      });
+      expect(dry.calls).toContainEqual([
+        "agy", "conversations", "clean", "--older-than", "7d", "--keep-recent", "8", "--dry-run",
+      ]);
+      expect(dry.calls.some((c) => c[0] === "agy" && c.includes("--yes"))).toBe(false);
+
+      // 3. Live opt-in with overrides keeps max(20, 3 + 5) = 20 and executes with --yes.
+      const live = makeMockEnv(dir, { configPath, hasAgy: true, agents, agyDryRun: dryRunOut });
+      const liveReport = runCleanup(live.env, {
+        cleanAgyHistory: true,
+        agyOlderThan: "24h",
+        agyKeepRecent: 20,
+        skipGh: true,
+        skipFetch: true,
+      });
+      expect(liveReport.agy_history_cleaned).toEqual({
+        dry_run: false,
+        older_than: "24h",
+        keep_recent: 20,
+        configured_keep_recent: 20,
+        live_agy_agents: 3,
+        safety_floor: 8,
+        matched_main: 4,
+        matched_subagents: 1,
+        reclaim_mb: 22.5,
+        executed: true,
+      });
+      expect(live.calls).toContainEqual([
+        "agy", "conversations", "clean", "--older-than", "24h", "--keep-recent", "20", "--dry-run",
+      ]);
+      expect(live.calls).toContainEqual([
+        "agy", "conversations", "clean", "--older-than", "24h", "--keep-recent", "20", "--yes",
+      ]);
+
+      // 4. Zero matches on live run skips --yes.
+      const zero = makeMockEnv(dir, { configPath, hasAgy: true, agents });
+      const zeroReport = runCleanup(zero.env, { cleanAgyHistory: true, skipGh: true, skipFetch: true });
+      expect(zeroReport.agy_history_cleaned?.executed).toBe(false);
+      expect(zeroReport.agy_history_cleaned?.reason).toBe("no matching conversations");
+      expect(zero.calls.some((c) => c[0] === "agy" && c.includes("--yes"))).toBe(false);
+
+      // 5. Empty/invalid older_than or disabled config without override refuses execution.
+      const emptyDur = makeMockEnv(dir, { configPath, hasAgy: true, agents, agyDryRun: dryRunOut });
+      const emptyDurReport = runCleanup(emptyDur.env, { cleanAgyHistory: true, agyOlderThan: "  ", skipGh: true, skipFetch: true });
+      expect(emptyDurReport.agy_history_cleaned).toBeNull();
+      expect(emptyDurReport.skipped.some((s) => s.kind === "agy_history" && /older_than/i.test(s.reason))).toBe(true);
+      expect(emptyDur.calls.some((c) => c[0] === "agy")).toBe(false);
+
+      const disabledPath = join(dir, "disabled.json");
+      writeFileSync(disabledPath, JSON.stringify({ agy_history: false }));
+      const dis = makeMockEnv(dir, { configPath: disabledPath, hasAgy: true, agents, agyDryRun: dryRunOut });
+      const disReport = runCleanup(dis.env, { cleanAgyHistory: true, skipGh: true, skipFetch: true });
+      expect(disReport.agy_history_cleaned).toBeNull();
+      expect(disReport.skipped.some((s) => s.kind === "agy_history" && /disabled/i.test(s.reason))).toBe(true);
+      expect(dis.calls.some((c) => c[0] === "agy")).toBe(false);
     });
   });
 });

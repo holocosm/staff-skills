@@ -43,7 +43,7 @@ Run:
 mise x bun -- bun --no-env-file scripts/setup.ts --show
 ```
 
-Show the config file path and the user-friendly summary fields (`idle`, `target_ref`, `keep_handles`, `keep_projects`, `keep_branches`, `rotate_mb.agy`, `rotate_mb.omp`), then present this menu:
+Show the config file path and the user-friendly summary fields (`idle`, `target_ref`, `keep_handles`, `keep_projects`, `keep_branches`, `rotate_mb.agy`, `rotate_mb.omp`, `agy_history`), then present this menu:
 
 1. Leave as is / finish → go to **P5**.
 2. Edit → go to **P4.M1**.
@@ -60,6 +60,7 @@ Walk each config parameter one by one in grill-me style:
 5. `keep_branches` (string list of protected branch names)
 6. `rotate_mb.agy` (positive number in MB)
 7. `rotate_mb.omp` (positive number in MB)
+8. `agy_history` (`{ "older_than": "7d", "keep_recent": 20 }`, where `older_than` matches `^\d+[smhdw]$` and `keep_recent` is a non-negative integer; or `null`/`false` to disable read-only AGY history auditing)
 
 Rules for every prompt in **P4.M1**:
 
@@ -71,7 +72,7 @@ Rules for every prompt in **P4.M1**:
 mise x bun -- bun --no-env-file scripts/setup.ts --update '<json-patch>'
 ```
 
-You can also pass repeatable `--set key=value` flags (e.g. `--set idle=45m --set rotate_mb.agy=30 --set keep_projects=app,api`) and `--merge` to union/dedupe array fields instead of replacing them. Once applied (or if all fields were skipped), return to **P3**.
+You can also pass repeatable `--set key=value` flags (e.g. `--set idle=45m --set rotate_mb.agy=30 --set keep_projects=app,api --set agy_history.older_than=24h --set agy_history.keep_recent=15` or `--set agy_history=null`) and `--merge` to union/dedupe array fields instead of replacing them. Once applied (or if all fields were skipped), return to **P3**.
 
 ### P4.M2 — Import from Chief memory and instructions
 
@@ -80,7 +81,7 @@ You can also pass repeatable `--set key=value` flags (e.g. `--set idle=45m --set
    > Reading Chief's `MEMORY.md` and `AGENTS.md` brings any information they contain into the model context where it could be exposed. Confirm only if you want to proceed.
 
 2. If **declined** → return to **P3**.
-3. If **confirmed** → inspect Chief's `MEMORY.md` and `AGENTS.md` only for rules matching the `chief-staff.json` schema (`idle`, `target_ref`, `keep_handles`, `keep_projects`, `keep_branches`, `rotate_mb`).
+3. If **confirmed** → inspect Chief's `MEMORY.md` and `AGENTS.md` only for rules matching the `chief-staff.json` schema (`idle`, `target_ref`, `keep_handles`, `keep_projects`, `keep_branches`, `rotate_mb`, `agy_history`).
 4. If no matching candidates are found → tell the user and return to **P3**.
 5. If candidates are found → preview the validated diff without writing:
 

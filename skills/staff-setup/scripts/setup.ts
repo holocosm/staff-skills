@@ -2,6 +2,11 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
+export interface AgyHistoryConfig {
+  older_than: string;
+  keep_recent: number;
+}
+
 export interface StaffConfig {
   idle: string;
   target_ref: string;
@@ -9,6 +14,7 @@ export interface StaffConfig {
   keep_projects: string[];
   keep_branches: string[];
   rotate_mb: { agy: number; omp: number };
+  agy_history: AgyHistoryConfig | null;
 }
 
 export const DEFAULT_CONFIG: StaffConfig = {
@@ -18,6 +24,7 @@ export const DEFAULT_CONFIG: StaffConfig = {
   keep_projects: [],
   keep_branches: [],
   rotate_mb: { agy: 25, omp: 20 },
+  agy_history: { older_than: "7d", keep_recent: 20 },
 };
 
 const ALLOWED_TOP_KEYS = new Set([
@@ -27,9 +34,12 @@ const ALLOWED_TOP_KEYS = new Set([
   "keep_projects",
   "keep_branches",
   "rotate_mb",
+  "agy_history",
 ]);
 const ALLOWED_ROTATE_KEYS = new Set(["agy", "omp"]);
+const ALLOWED_AGY_HISTORY_KEYS = new Set(["older_than", "keep_recent"]);
 const IDLE_DURATION_RE = /^\d+[smhd]$/;
+const AGY_DURATION_RE = /^\d+[smhdw]$/;
 const REQUIRED_TOOLS = ["mise", "bun", "moshi-hook", "herdr", "git"] as const;
 const OPTIONAL_TOOLS = ["gh", "tmux"] as const;
 
@@ -91,6 +101,7 @@ const cloneDefaultConfig = (): StaffConfig => ({
   keep_projects: [],
   keep_branches: [],
   rotate_mb: { ...DEFAULT_CONFIG.rotate_mb },
+  agy_history: DEFAULT_CONFIG.agy_history ? { ...DEFAULT_CONFIG.agy_history } : null,
 });
 
 const resolveConfigPath = (configPath?: string): string =>
@@ -150,6 +161,22 @@ function readNormalizedConfig(configPath: string): { exists: boolean; config: St
       base.rotate_mb.omp = parsed.rotate_mb.omp;
     }
   }
+  if (parsed.agy_history === null || parsed.agy_history === false) {
+    base.agy_history = null;
+  } else if (isPlainObject(parsed.agy_history)) {
+    const ah = cloneDefaultConfig().agy_history!;
+    if (typeof parsed.agy_history.older_than === "string" && AGY_DURATION_RE.test(parsed.agy_history.older_than.trim())) {
+      ah.older_than = parsed.agy_history.older_than.trim();
+    }
+    if (
+      typeof parsed.agy_history.keep_recent === "number" &&
+      Number.isInteger(parsed.agy_history.keep_recent) &&
+      parsed.agy_history.keep_recent >= 0
+    ) {
+      ah.keep_recent = parsed.agy_history.keep_recent;
+    }
+    base.agy_history = ah;
+  }
   return { exists: true, config: base, existingKeys };
 }
 
@@ -203,6 +230,32 @@ function validatePatch(patch: unknown): Partial<StaffConfig> {
         nextRot[rotKey as "agy" | "omp"] = validatePositiveNumber(`rotate_mb.${rotKey}`, rotVal);
       }
       validated.rotate_mb = nextRot as StaffConfig["rotate_mb"];
+    } else if (key === "agy_history") {
+      if (value === null || value === false) {
+        validated.agy_history = null;
+      } else {
+        if (!isPlainObject(value)) {
+          throw new Error("agy_history must be an object with older_than/keep_recent, null, or false");
+        }
+        const nextAh: Partial<AgyHistoryConfig> = {};
+        for (const [ahKey, ahVal] of Object.entries(value)) {
+          if (!ALLOWED_AGY_HISTORY_KEYS.has(ahKey)) {
+            throw new Error(`unknown key 'agy_history.${ahKey}' in config patch`);
+          }
+          if (ahKey === "older_than") {
+            if (typeof ahVal !== "string" || !AGY_DURATION_RE.test(ahVal.trim())) {
+              throw new Error("agy_history.older_than must be a duration string matching ^\\d+[smhdw]$ (e.g. 24h, 7d, 2w)");
+            }
+            nextAh.older_than = ahVal.trim();
+          } else if (ahKey === "keep_recent") {
+            if (typeof ahVal !== "number" || !Number.isInteger(ahVal) || ahVal < 0) {
+              throw new Error("agy_history.keep_recent must be a non-negative integer");
+            }
+            nextAh.keep_recent = ahVal;
+          }
+        }
+        validated.agy_history = nextAh as AgyHistoryConfig;
+      }
     }
   }
   return validated;
@@ -222,6 +275,9 @@ const sameStringArray = (a: string[], b: string[]): boolean =>
 
 function formatSummaryLines(config: StaffConfig): string[] {
   const list = (items: string[]) => (items.length ? items.join(", ") : "(none)");
+  const agyHistorySummary = config.agy_history
+    ? `older_than=${config.agy_history.older_than}, keep_recent=${config.agy_history.keep_recent}`
+    : "disabled";
   return [
     `idle: ${config.idle}`,
     `target_ref: ${config.target_ref}`,
@@ -229,6 +285,7 @@ function formatSummaryLines(config: StaffConfig): string[] {
     `keep_projects: ${list(config.keep_projects)}`,
     `keep_branches: ${list(config.keep_branches)}`,
     `rotate_mb: agy=${config.rotate_mb.agy}MB, omp=${config.rotate_mb.omp}MB`,
+    `agy_history: ${agyHistorySummary}`,
   ];
 }
 
@@ -296,6 +353,20 @@ export function updateConfig(options: UpdateConfigOptions): UpdateConfigReport {
   const validated = validatePatch(options.patch);
   const { config: current } = readNormalizedConfig(configPath);
 
+  const hasAgyHistoryPatch = Object.prototype.hasOwnProperty.call(options.patch, "agy_history");
+  let nextAgyHistory: AgyHistoryConfig | null = current.agy_history ? { ...current.agy_history } : null;
+  if (hasAgyHistoryPatch) {
+    if (validated.agy_history === null) {
+      nextAgyHistory = null;
+    } else if (validated.agy_history) {
+      const fallback = current.agy_history ?? DEFAULT_CONFIG.agy_history!;
+      nextAgyHistory = {
+        older_than: validated.agy_history.older_than ?? fallback.older_than,
+        keep_recent: validated.agy_history.keep_recent ?? fallback.keep_recent,
+      };
+    }
+  }
+
   const next: StaffConfig = {
     idle: validated.idle ?? current.idle,
     target_ref: validated.target_ref ?? current.target_ref,
@@ -312,6 +383,7 @@ export function updateConfig(options: UpdateConfigOptions): UpdateConfigReport {
       agy: validated.rotate_mb?.agy ?? current.rotate_mb.agy,
       omp: validated.rotate_mb?.omp ?? current.rotate_mb.omp,
     },
+    agy_history: nextAgyHistory,
   };
 
   const diff: Record<string, FieldDiff> = {};
@@ -322,6 +394,13 @@ export function updateConfig(options: UpdateConfigOptions): UpdateConfigReport {
   if (!sameStringArray(next.keep_branches, current.keep_branches)) diff.keep_branches = { before: current.keep_branches, after: next.keep_branches };
   if (next.rotate_mb.agy !== current.rotate_mb.agy) diff["rotate_mb.agy"] = { before: current.rotate_mb.agy, after: next.rotate_mb.agy };
   if (next.rotate_mb.omp !== current.rotate_mb.omp) diff["rotate_mb.omp"] = { before: current.rotate_mb.omp, after: next.rotate_mb.omp };
+  const sameAgyHistory =
+    (next.agy_history === null && current.agy_history === null) ||
+    (next.agy_history !== null &&
+      current.agy_history !== null &&
+      next.agy_history.older_than === current.agy_history.older_than &&
+      next.agy_history.keep_recent === current.agy_history.keep_recent);
+  if (!sameAgyHistory) diff.agy_history = { before: current.agy_history, after: next.agy_history };
 
   const changed = Object.keys(diff).length > 0;
   let status: UpdateConfigReport["status"];
@@ -349,6 +428,20 @@ function parseSetPairs(pairs: string[]): Record<string, unknown> {
       const sub = key.split(".")[1]!;
       const existing = isPlainObject(patch.rotate_mb) ? patch.rotate_mb : {};
       patch.rotate_mb = { ...existing, [sub]: num };
+    } else if (key === "agy_history") {
+      const trimmed = rawVal.trim().toLowerCase();
+      if (trimmed === "null" || trimmed === "false" || trimmed === "off" || trimmed === "disabled") {
+        patch.agy_history = null;
+      } else {
+        throw new Error(`invalid --set agy_history value '${rawVal}'; use null/false/off or agy_history.older_than / agy_history.keep_recent`);
+      }
+    } else if (key === "agy_history.older_than") {
+      const existing = isPlainObject(patch.agy_history) ? patch.agy_history : {};
+      patch.agy_history = { ...existing, older_than: rawVal.trim() };
+    } else if (key === "agy_history.keep_recent") {
+      const num = Number(rawVal.trim());
+      const existing = isPlainObject(patch.agy_history) ? patch.agy_history : {};
+      patch.agy_history = { ...existing, keep_recent: num };
     } else if (key === "keep_handles" || key === "keep_projects" || key === "keep_branches") {
       patch[key] = rawVal.trim() === "" ? [] : rawVal.split(",").map((v) => v.trim());
     } else {
@@ -400,10 +493,15 @@ if (import.meta.main) {
         isPlainObject(jsonPatch.rotate_mb) && isPlainObject(setPatch.rotate_mb)
           ? { ...jsonPatch.rotate_mb, ...setPatch.rotate_mb }
           : undefined;
+      const combinedAgyHistory =
+        isPlainObject(jsonPatch.agy_history) && isPlainObject(setPatch.agy_history)
+          ? { ...jsonPatch.agy_history, ...setPatch.agy_history }
+          : undefined;
       const patch = {
         ...jsonPatch,
         ...setPatch,
         ...(combinedRotate ? { rotate_mb: combinedRotate } : {}),
+        ...(combinedAgyHistory ? { agy_history: combinedAgyHistory } : {}),
       };
       console.log(JSON.stringify(updateConfig({
         configPath: values.config,

@@ -43,7 +43,8 @@ Both `staff-cleanup` scripts read `$HOME/.moshi/chief/chief-staff.json` when pre
   "keep_handles": [],
   "keep_projects": [],
   "keep_branches": [],
-  "rotate_mb": { "agy": 25, "omp": 20 }
+  "rotate_mb": { "agy": 25, "omp": 20 },
+  "agy_history": { "older_than": "7d", "keep_recent": 20 }
 }
 ```
 
@@ -65,13 +66,15 @@ mise x bun -- bun --no-env-file skills/staff-setup/scripts/setup.ts
 - `--target <ref>` — Override merge reachability target (default `origin/main`).
 - `--config <path>` — Override config file path.
 - `--repo <path>` — Include an explicit repository root (repeatable).
-- `--skip-fetch` / `--skip-gh` — Skip `git fetch` or `gh pr list` checks.
+- `--skip-fetch` / `--skip-gh` / `--skip-agy-history` — Skip `git fetch`, `gh pr list`, or read-only `agy conversations clean --dry-run` checks.
 
 `skills/staff-cleanup/scripts/clean.ts`:
 
 - `--dry-run` — Validate safety gates and report what would be closed or removed without mutating anything.
 - `--handle <handle>` / `--worktree <path>` — Approve specific handles or linked worktrees (repeatable).
-- `--delete-branch` — Delete merged local branches with `git branch -d` (never `-D`).
+- `--delete-branch` — Delete merged local branches with `git branch -d` (never `-D` except verified `merged_pr`).
+- `--clean-agy-history` — Opt-in cleanup of saved AGY conversations via `agy conversations clean` (never executed unless explicitly passed; enforces `keep_recent >= max(configured, live agy agents + 5)` and non-empty `older_than`).
+- `--agy-older-than <dur>` / `--agy-keep-recent <n>` — Optional overrides for `--clean-agy-history`.
 - `--skip-tidy` / `--skip-trust` / `--skip-gh` / `--skip-fetch` — Skip individual steps.
 
 `skills/staff-setup/scripts/setup.ts`:
