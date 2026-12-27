@@ -6,6 +6,23 @@ export const OMP_ROTATE_BYTES = 20_000_000;
 export const COMPACT_CONTEXT_REMAINING_MAX = 30;
 export const DEFAULT_IDLE_DURATION = "30m";
 export const DEFAULT_TARGET_REF = "origin/main";
+export const DEFAULT_AGY_HISTORY_OLDER_THAN = "7d";
+export const DEFAULT_AGY_HISTORY_KEEP_RECENT = 20;
+export const AGY_HISTORY_SAFETY_MARGIN = 5;
+export const AGY_DURATION_RE = /^\d+[smhdw]$/;
+
+export interface AgyHistoryConfig {
+  older_than: string;
+  keep_recent: number;
+}
+
+export interface AgyHistoryAudit {
+  older_than: string;
+  keep_recent: number;
+  matched_main: number;
+  matched_subagents: number;
+  reclaim_mb: number;
+}
 
 export interface ChiefStaffConfig {
   idle: string;
@@ -14,6 +31,7 @@ export interface ChiefStaffConfig {
   keep_projects: string[];
   keep_branches: string[];
   rotate_mb: { agy: number; omp: number };
+  agy_history: AgyHistoryConfig | null;
 }
 
 export const DEFAULT_CHIEF_STAFF_CONFIG: ChiefStaffConfig = {
@@ -23,6 +41,10 @@ export const DEFAULT_CHIEF_STAFF_CONFIG: ChiefStaffConfig = {
   keep_projects: [],
   keep_branches: [],
   rotate_mb: { agy: 25, omp: 20 },
+  agy_history: {
+    older_than: DEFAULT_AGY_HISTORY_OLDER_THAN,
+    keep_recent: DEFAULT_AGY_HISTORY_KEEP_RECENT,
+  },
 };
 
 export interface CommandResult { exitCode: number; stdout: string; stderr: string; }
@@ -31,6 +53,7 @@ export type CommandRunner = (cmd: string[], options?: { cwd?: string }) => Comma
 export interface StaffEnv {
   homeDir: string;
   run: CommandRunner;
+  hasBinary?: (name: string) => boolean;
   nowMs?: number;
   configPath?: string;
   agyConversationsDir?: string;
@@ -216,6 +239,7 @@ export function defaultEnv(): StaffEnv {
   return {
     homeDir,
     run: defaultCommandRunner,
+    hasBinary: (name: string) => typeof Bun.which(name) === "string",
     nowMs: Date.now(),
     configPath: defaultConfigPath(homeDir),
     agyConversationsDir: join(homeDir, ".gemini", "antigravity-cli", "conversations"),
@@ -227,17 +251,54 @@ export function safeJson<T>(raw: string): T | null {
   try { return JSON.parse(raw) as T; } catch { return null; }
 }
 
+const cloneDefaultAgyHistory = (): AgyHistoryConfig => ({
+  older_than: DEFAULT_AGY_HISTORY_OLDER_THAN,
+  keep_recent: DEFAULT_AGY_HISTORY_KEEP_RECENT,
+});
+
+const cloneDefaultConfig = (): ChiefStaffConfig => ({
+  ...DEFAULT_CHIEF_STAFF_CONFIG,
+  keep_handles: [],
+  keep_projects: [],
+  keep_branches: [],
+  rotate_mb: { ...DEFAULT_CHIEF_STAFF_CONFIG.rotate_mb },
+  agy_history: cloneDefaultAgyHistory(),
+});
+
 const stringList = (v: unknown): string[] =>
   Array.isArray(v) ? v.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [];
 
 export function loadChiefStaffConfig(configPath: string | undefined, warnings: string[]): ChiefStaffConfig {
-  if (!configPath || !existsSync(configPath)) return { ...DEFAULT_CHIEF_STAFF_CONFIG, rotate_mb: { ...DEFAULT_CHIEF_STAFF_CONFIG.rotate_mb } };
+  if (!configPath || !existsSync(configPath)) return cloneDefaultConfig();
   const parsed = safeJson<Record<string, unknown>>(readFileSync(configPath, "utf8"));
   if (!parsed || typeof parsed !== "object") {
     warnings.push(`invalid JSON in ${configPath}; using defaults`);
-    return { ...DEFAULT_CHIEF_STAFF_CONFIG, rotate_mb: { ...DEFAULT_CHIEF_STAFF_CONFIG.rotate_mb } };
+    return cloneDefaultConfig();
   }
   const rot = (parsed.rotate_mb && typeof parsed.rotate_mb === "object" ? parsed.rotate_mb : {}) as Record<string, unknown>;
+  let agyHistory: AgyHistoryConfig | null = cloneDefaultAgyHistory();
+  if (parsed.agy_history === null || parsed.agy_history === false) {
+    agyHistory = null;
+  } else if (parsed.agy_history !== undefined) {
+    if (typeof parsed.agy_history !== "object" || Array.isArray(parsed.agy_history)) {
+      warnings.push(`invalid agy_history in ${configPath}; using defaults`);
+    } else {
+      const ah = parsed.agy_history as Record<string, unknown>;
+      let olderThan = DEFAULT_AGY_HISTORY_OLDER_THAN;
+      if (typeof ah.older_than === "string" && AGY_DURATION_RE.test(ah.older_than.trim())) {
+        olderThan = ah.older_than.trim();
+      } else if (ah.older_than !== undefined) {
+        warnings.push(`invalid agy_history.older_than in ${configPath}; using default ${DEFAULT_AGY_HISTORY_OLDER_THAN}`);
+      }
+      let keepRecent = DEFAULT_AGY_HISTORY_KEEP_RECENT;
+      if (typeof ah.keep_recent === "number" && Number.isInteger(ah.keep_recent) && ah.keep_recent >= 0) {
+        keepRecent = ah.keep_recent;
+      } else if (ah.keep_recent !== undefined) {
+        warnings.push(`invalid agy_history.keep_recent in ${configPath}; using default ${DEFAULT_AGY_HISTORY_KEEP_RECENT}`);
+      }
+      agyHistory = { older_than: olderThan, keep_recent: keepRecent };
+    }
+  }
   return {
     idle: typeof parsed.idle === "string" && parsed.idle.trim() ? parsed.idle.trim() : DEFAULT_IDLE_DURATION,
     target_ref: typeof parsed.target_ref === "string" && parsed.target_ref.trim() ? parsed.target_ref.trim() : DEFAULT_TARGET_REF,
@@ -248,6 +309,72 @@ export function loadChiefStaffConfig(configPath: string | undefined, warnings: s
       agy: typeof rot.agy === "number" && rot.agy > 0 ? rot.agy : DEFAULT_CHIEF_STAFF_CONFIG.rotate_mb.agy,
       omp: typeof rot.omp === "number" && rot.omp > 0 ? rot.omp : DEFAULT_CHIEF_STAFF_CONFIG.rotate_mb.omp,
     },
+    agy_history: agyHistory,
+  };
+}
+
+const AGY_CLEAN_MAIN_SUB_RE =
+  /^Matched\s+(\d+)\s+main\s+conversation\(s\)\s+and\s+(\d+)\s+subagent\(s\)\s+to\s+delete\s+\(([0-9]+(?:\.[0-9]+)?)\s*(B|KB|MB|GB)\s+on\s+disk\):/im;
+const AGY_CLEAN_FLAT_RE =
+  /^Matched\s+(\d+)\s+conversation\(s\)\s+to\s+delete\s+\(([0-9]+(?:\.[0-9]+)?)\s*(B|KB|MB|GB)\s+on\s+disk\):/im;
+
+function toReclaimMb(value: number, unit: string): number {
+  const upper = unit.toUpperCase();
+  const mb = upper === "GB" ? value * 1_000 : upper === "MB" ? value : upper === "KB" ? value / 1_000 : value / 1_000_000;
+  return Number(mb.toFixed(3));
+}
+
+/** Parses `agy conversations clean` summary lines; returns null when nothing matched or unrecognized. */
+export function parseAgyCleanOutput(
+  output: string,
+): { matched_main: number; matched_subagents: number; reclaim_mb: number } | null {
+  if (!output) return null;
+  const mainSub = AGY_CLEAN_MAIN_SUB_RE.exec(output);
+  if (mainSub) {
+    const matchedMain = Number.parseInt(mainSub[1]!, 10);
+    const matchedSubagents = Number.parseInt(mainSub[2]!, 10);
+    if (matchedMain + matchedSubagents <= 0) return null;
+    const reclaimMb = toReclaimMb(Number.parseFloat(mainSub[3]!), mainSub[4]!);
+    return { matched_main: matchedMain, matched_subagents: matchedSubagents, reclaim_mb: reclaimMb };
+  }
+  const flat = AGY_CLEAN_FLAT_RE.exec(output);
+  if (flat) {
+    const matchedMain = Number.parseInt(flat[1]!, 10);
+    if (matchedMain <= 0) return null;
+    const reclaimMb = toReclaimMb(Number.parseFloat(flat[2]!), flat[3]!);
+    return { matched_main: matchedMain, matched_subagents: 0, reclaim_mb: reclaimMb };
+  }
+  return null;
+}
+
+export function isAgyAvailable(env: StaffEnv): boolean {
+  return env.hasBinary ? env.hasBinary("agy") : true;
+}
+
+/** Strictly read-only dry-run audit via `agy conversations clean --dry-run`. */
+export function auditAgyHistory(
+  env: StaffEnv,
+  cfg: AgyHistoryConfig | null,
+  warnings: string[],
+): AgyHistoryAudit | null {
+  if (!cfg || !isAgyAvailable(env)) return null;
+  const res = env.run([
+    "agy", "conversations", "clean",
+    "--older-than", cfg.older_than,
+    "--keep-recent", String(cfg.keep_recent),
+    "--dry-run",
+  ]);
+  if (res.exitCode === 127) return null;
+  if (res.exitCode !== 0) {
+    warnings.push(`agy conversations clean --dry-run failed (exit ${res.exitCode})${res.stderr.trim() ? `: ${res.stderr.trim()}` : ""}`);
+    return null;
+  }
+  const parsed = parseAgyCleanOutput(`${res.stdout}\n${res.stderr}`);
+  if (!parsed) return null;
+  return {
+    older_than: cfg.older_than,
+    keep_recent: cfg.keep_recent,
+    ...parsed,
   };
 }
 
