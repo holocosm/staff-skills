@@ -201,6 +201,7 @@ describe("staff-cleanup audit", () => {
         p: "free",
         pane: "w4:p1",
         idle_s: 3600,
+        why_close: "tidy_idle",
       }]);
       expect(prod.keep).toEqual([
         { h: "antigravity:pinh0001-0000-0000-0000-000000000000", th: "antigravity:pinh0001", p: "a", pane: "w2:p1", idle_s: 3600, why: "pin:h" },
@@ -254,6 +255,7 @@ describe("staff-cleanup audit", () => {
           occ: 0,
           reach: "reachable",
           br_del: "safe_d",
+          why_close: "merged_wt",
         },
         {
           wt: orphan.worktree,
@@ -286,7 +288,7 @@ describe("staff-cleanup audit", () => {
 
   test("keeps UUIDv7 omp handles unambiguous, avoids cross-joining worktrees, and checks otherOccupants by pane/full handle", () => {
     withTempDir((dir) => {
-      const wtA = initTempRepoWithWorktree(join(dir, "wtA"), { branch: "feat/supernova", mergedIntoMain: true });
+      const wtA = initTempRepoWithWorktree(join(dir, "wtA"), { branch: "feat/demo", mergedIntoMain: true });
       const wtB = initTempRepoWithWorktree(join(dir, "wtB"), { branch: "feat/dispatcharr", mergedIntoMain: false });
       const idA = "01a2aa35-9be3-755b-a333-6084940df797";
       const idB = "01a2aa35-8cae-746e-9abf-3691f44d4639";
@@ -294,7 +296,7 @@ describe("staff-cleanup audit", () => {
 
       const { env } = makeMockEnv(dir, {
         agents: [
-          { source: "omp", sessionId: idA, paneId: "w1Y:p4", tabId: "w1Y:t4", status: "done", project: "supernova", title: "Resume Nova TV" },
+          { source: "omp", sessionId: idA, paneId: "w1Y:p4", tabId: "w1Y:t4", status: "done", project: "demo", title: "Resume Nova TV" },
           { source: "omp", sessionId: idB, paneId: "w25:p2", tabId: "w25:t2", status: "done", project: "ism-cloud", title: "Artificial Analysis MCP" },
           { source: "omp", sessionId: idC, paneId: "w1Y:p5", tabId: "w1Y:t5", status: "idle", project: "feat-dispatcharr-logto-access", title: "Logto access review" },
         ],
@@ -450,7 +452,8 @@ describe("staff-cleanup audit", () => {
         occ: 0,
         reach: "merged_pr",
         pr: 42,
-        br_del: "squash_caveat",
+        br_del: "merged_pr_D",
+        why_close: "merged_wt",
       }]);
       expect(prod.compact).toEqual([{
         h: `antigravity:${idCompact}`,
@@ -539,7 +542,7 @@ describe("staff-cleanup clean", () => {
 
       const report = runCleanup(env, {
         handles: ["antigravity:idle0001"], worktrees: [worktree], idle: "1m",
-        deleteBranch: true, skipGh: true, skipFetch: true,
+        deleteBranch: true, useTidy: true, skipGh: true, skipFetch: true,
       });
 
       expect(report.skipped).toEqual([]);
@@ -581,18 +584,32 @@ describe("staff-cleanup clean", () => {
       expect(calls.some((c) => c.includes("--confirm"))).toBe(false);
 
       // 2. Dry-run approving only idA must keep worktree because sibling idB still occupies w1:p2
+      //    and Dec 26 audit marks idA wt_blocked while another pane shares the worktree.
       const dry = runCleanup(env, {
         handles: [`omp:${idA}`], worktrees: [worktree], dryRun: true, skipGh: true, skipFetch: true,
       });
-      expect(dry.closed_handles).toEqual([`omp:${idA}`]);
+      expect(dry.closed_handles).toEqual([]);
       expect(dry.removed_worktrees).toEqual([]);
       expect(dry.skipped.some((s) => s.kind === "worktree" && s.reason.includes("w1:p2"))).toBe(true);
 
-      // 3. Live run passes exact tidy_handle (omp:01a2aa35-9be3), never 8-char omp:01a2aa35
-      calls.length = 0;
-      const live = runCleanup(env, { handles: [`omp:${idA}`], skipGh: true, skipFetch: true });
+      // 3. When idA is not sharing idB's worktree, live run passes exact tidy_handle (omp:01a2aa35-9be3), never 8-char omp:01a2aa35
+      const { env: envSep, calls: callsSep } = makeMockEnv(dir, {
+        agents: [
+          { source: "omp", sessionId: idA, paneId: "w1:p1", status: "done" },
+          { source: "omp", sessionId: idB, paneId: "w1:p2", status: "done" },
+        ],
+        tidy: [
+          { handle: "omp:01a2aa35-9be3", source: "omp", sessionId: idA, paneId: "w1:p1", idleSeconds: 3600 },
+          { handle: "omp:01a2aa35-8cae", source: "omp", sessionId: idB, paneId: "w1:p2", idleSeconds: 3600 },
+        ],
+        panes: [
+          { pane_id: "w1:p1", workspace_id: "w1", tab_id: "w1:t1", agent: "omp", agent_status: "done", cwd: "/tmp/separate-a" },
+          { pane_id: "w1:p2", workspace_id: "w1", tab_id: "w1:t2", agent: "omp", agent_status: "done", cwd: worktree },
+        ],
+      });
+      const live = runCleanup(envSep, { handles: [`omp:${idA}`], useTidy: true, skipGh: true, skipFetch: true });
       expect(live.closed_handles).toEqual([`omp:${idA}`]);
-      expect(calls).toContainEqual(["moshi-hook", "chief", "tidy", "--idle", "30m", "--confirm", "omp:01a2aa35-9be3"]);
+      expect(callsSep).toContainEqual(["moshi-hook", "chief", "tidy", "--idle", "30m", "--confirm", "omp:01a2aa35-9be3"]);
     });
   });
 
@@ -604,9 +621,176 @@ describe("staff-cleanup clean", () => {
         tidy: [{ paneId: "w5:p1", sessionId: idA, idleSeconds: 3600 }],
       });
 
-      const report = runCleanup(env, { handles: [`omp:${idA}`], skipGh: true, skipFetch: true });
+      const report = runCleanup(env, { handles: [`omp:${idA}`], useTidy: true, skipGh: true, skipFetch: true });
       expect(report.closed_handles).toEqual([`omp:${idA}`]);
       expect(calls).toContainEqual(["moshi-hook", "chief", "tidy", "--idle", "30m", "--confirm", `omp:${idA}`]);
+    });
+  });
+
+  test("handles sessionId null, missing, and empty rows safely in buildAuditReport and formatProdAudit", () => {
+    withTempDir((dir) => {
+      const merged = initTempRepoWithWorktree(join(dir, "merged"), { branch: "feat/sessionless-occ", mergedIntoMain: true });
+      const { env } = makeMockEnv(dir, {
+        agents: [
+          { source: "antigravity", sessionId: "good0001-0000-0000-0000-000000000000", paneId: "w1:p1", tabId: "w1:t1", status: "done", project: "good-proj" },
+          { source: "antigravity", sessionId: null, paneId: "w9:p1", tabId: "w9:t1", status: "idle", project: "pending-agent" },
+          { source: "omp", paneId: "w9:p2", tabId: "w9:t2", status: "idle", project: "missing-id" },
+          { source: "copilot", sessionId: "   ", status: "done", project: "empty-id" },
+          null,
+        ],
+        tasks: {
+          open: [],
+          ended: [{ id: "t-done", handle: "antigravity:good0001", sessionId: "good0001-0000-0000-0000-000000000000", state: "finished" }],
+        },
+        panes: [
+          { pane_id: "w1:p1", workspace_id: "w1", tab_id: "w1:t1", agent: "agy", agent_status: "done", cwd: "/tmp/good" },
+          { pane_id: "w9:p1", workspace_id: "w9", tab_id: "w9:t1", agent: "agy", agent_status: "idle", cwd: merged.worktree },
+          { pane_id: "w9:p2", workspace_id: "w9", tab_id: "w9:t2", agent: "omp", agent_status: "idle", cwd: "/tmp/missing" },
+        ],
+      });
+
+      const full = buildAuditReport(env, { repos: [merged.primary], skipFetch: true, skipGh: true });
+      expect(full.agents).toHaveLength(4);
+      const byHandle = new Map(full.agents.map((a) => [a.handle, a]));
+
+      const good = byHandle.get("antigravity:good0001-0000-0000-0000-000000000000");
+      expect(good?.eligibility.candidate_close).toBe(true);
+      expect(good?.eligibility.close_reason).toBe("ended_task");
+
+      const nullRow = byHandle.get("antigravity@w9:p1");
+      expect(nullRow?.session_id).toBeNull();
+      expect(nullRow?.eligibility.protected).toBe(true);
+      expect(nullRow?.eligibility.candidate_close).toBe(false);
+      expect(nullRow?.eligibility.candidate_compact).toBe(false);
+      expect(nullRow?.eligibility.candidate_rotate).toBe(false);
+      expect(nullRow?.history.status).toBe("unknown");
+
+      const missingRow = byHandle.get("omp@w9:p2");
+      expect(missingRow?.session_id).toBeNull();
+      expect(missingRow?.eligibility.protected).toBe(true);
+
+      const emptyRow = byHandle.get("copilot:unknown");
+      expect(emptyRow?.session_id).toBeNull();
+      expect(emptyRow?.eligibility.protected).toBe(true);
+
+      // Sessionless agent occupying merged worktree protects the worktree and is not treated as an idle shell
+      expect(full.worktrees[0]?.occupants[0]?.handle).toBe("antigravity@w9:p1");
+      expect(full.worktrees[0]?.eligibility.candidate_remove).toBe(false);
+      expect(full.multiplexers.idle_shell_panes).toEqual([]);
+
+      const prod = formatProdAudit(full);
+      expect(prod.close).toEqual([{
+        h: "antigravity:good0001-0000-0000-0000-000000000000",
+        p: "good-proj",
+        pane: "w1:p1",
+        ws: "w1",
+        tab: "w1:t1",
+        why_close: "ended_task",
+      }]);
+      expect(prod.keep?.find((k) => k.h === "antigravity@w9:p1")?.why).toBe("no_session");
+      expect(prod.keep?.find((k) => k.h === "antigravity@w9:p1")?.wt).toBe(merged.worktree);
+      expect(prod.keep?.find((k) => k.h === "omp@w9:p2")?.why).toBe("no_session");
+      expect(prod.keep?.find((k) => k.h === "copilot:unknown")?.why).toBe("no_session");
+    });
+  });
+
+  test("runCleanup survives sessionId: null during initial audit and post-close re-fetch while protecting occupied worktrees", () => {
+    withTempDir((dir) => {
+      const freeWt = initTempRepoWithWorktree(join(dir, "free"), { branch: "feat/free", mergedIntoMain: true });
+      const occWt = initTempRepoWithWorktree(join(dir, "occ"), { branch: "feat/occ", mergedIntoMain: true });
+      let closedPane = false;
+      const { env, calls } = makeMockEnv(dir, {
+        agents: [
+          { source: "antigravity", sessionId: "good0001-0000-0000-0000-000000000000", paneId: "w2:p1", tabId: "w2:t1", status: "done" },
+          { source: "antigravity", sessionId: null, paneId: "w9:p1", tabId: "w9:t1", status: "idle" },
+        ],
+        tasks: {
+          open: [],
+          ended: [{ id: "t-done", handle: "antigravity:good0001", sessionId: "good0001-0000-0000-0000-000000000000", state: "finished" }],
+        },
+        workspaces: [
+          { workspace_id: "w2", label: "done-ws", tab_count: 1, pane_count: 1 },
+          { workspace_id: "w9", label: "pending-ws", tab_count: 1, pane_count: 1 },
+        ],
+        tabs: [
+          { tab_id: "w2:t1", workspace_id: "w2", pane_count: 1 },
+          { tab_id: "w9:t1", workspace_id: "w9", pane_count: 1 },
+        ],
+      });
+      const origRun = env.run;
+      env.run = (cmd, opts) => {
+        if (cmd[0] === "herdr" && cmd[1] === "pane" && cmd[2] === "close" && cmd[3] === "w2:p1") {
+          calls.push(cmd);
+          closedPane = true;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (cmd[0] === "herdr" && cmd[1] === "pane" && cmd[2] === "list") {
+          const panes = [
+            ...(closedPane ? [] : [{ pane_id: "w2:p1", workspace_id: "w2", tab_id: "w2:t1", agent: "agy", agent_status: "done", cwd: freeWt.worktree }]),
+            { pane_id: "w9:p1", workspace_id: "w9", tab_id: "w9:t1", agent: "agy", agent_status: "idle", cwd: occWt.worktree },
+          ];
+          return { exitCode: 0, stdout: JSON.stringify({ result: { panes } }), stderr: "" };
+        }
+        if (cmd[0] === "moshi-hook" && cmd[1] === "chief" && cmd[2] === "agents") {
+          const items = [
+            ...(closedPane ? [] : [{ source: "antigravity", sessionId: "good0001-0000-0000-0000-000000000000", paneId: "w2:p1", tabId: "w2:t1", status: "done" }]),
+            { source: "antigravity", sessionId: null, paneId: "w9:p1", tabId: "w9:t1", status: "idle" },
+          ];
+          return { exitCode: 0, stdout: JSON.stringify({ local: { items } }), stderr: "" };
+        }
+        return origRun(cmd, opts);
+      };
+
+      const report = runCleanup(env, {
+        handles: ["antigravity:good0001-0000-0000-0000-000000000000"],
+        worktrees: [freeWt.worktree, occWt.worktree],
+        deleteBranch: true,
+        skipGh: true,
+        skipFetch: true,
+      });
+
+      expect(report.closed_handles).toEqual(["antigravity:good0001-0000-0000-0000-000000000000"]);
+      expect(report.closed_workspaces).toEqual(["w2"]);
+      expect(report.removed_worktrees).toEqual([freeWt.worktree]);
+      expect(report.deleted_branches).toEqual(["feat/free"]);
+      expect(report.force_deleted_merged_branches).toEqual([]);
+      expect(report.skipped).toEqual([{
+        target: occWt.worktree,
+        kind: "worktree",
+        reason: "still occupied by pane(s): w9:p1",
+      }]);
+      expect(calls).toContainEqual(["herdr", "pane", "close", "w2:p1"]);
+      expect(calls).toContainEqual(["herdr", "workspace", "close", "w2"]);
+    });
+  });
+
+  test("clean.ts force-deletes branch with -D strictly when reachability is merged_pr", () => {
+    withTempDir((dir) => {
+      const squash = initTempRepoWithWorktree(join(dir, "squash"), { branch: "feat/squash-del", mergedIntoMain: false });
+      const squashHead = git(squash.worktree, "rev-parse", "HEAD");
+      writeFileSync(join(squash.primary, "squash.txt"), "squashed\n");
+      git(squash.primary, "add", "squash.txt");
+      git(squash.primary, "commit", "-m", "feat: squash merge (#99)");
+      git(squash.primary, "push", "origin", "main");
+      git(squash.primary, "fetch", "origin", "--prune");
+      const mergeSha = git(squash.primary, "rev-parse", "HEAD");
+
+      const { env, calls } = makeMockEnv(dir, {
+        ghPrs: [{ number: 99, url: "https://github.com/org/repo/pull/99", headRefOid: squashHead, mergeCommit: { oid: mergeSha } }],
+      });
+
+      const report = runCleanup(env, {
+        worktrees: [squash.worktree],
+        deleteBranch: true,
+        skipFetch: true,
+      });
+
+      expect(report.skipped).toEqual([]);
+      expect(report.removed_worktrees).toEqual([squash.worktree]);
+      expect(report.deleted_branches).toEqual(["feat/squash-del"]);
+      expect(report.force_deleted_merged_branches).toEqual(["feat/squash-del"]);
+      expect(calls).toContainEqual(["git", "-C", squash.primary, "branch", "-d", "feat/squash-del"]);
+      expect(calls).toContainEqual(["git", "-C", squash.primary, "branch", "-D", "feat/squash-del"]);
     });
   });
 });

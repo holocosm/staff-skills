@@ -4,7 +4,8 @@ import { parseArgs } from "node:util";
 import {
   agentHandle, agentHandleAliases, auditWorktree,
   COMPACT_CONTEXT_REMAINING_MAX, defaultEnv,
-  fetchAgents, fetchHerdrState, fetchTasks, fetchTidyPreview, isBusyStatus,
+  fetchAgents, fetchHerdrState, fetchTasks, fetchTidyPreview, hasSessionId,
+  isBusyStatus, isFinishedAgentStatus,
   loadChiefStaffConfig, normalizePath, parseWorktreePorcelain, pathContains, resolvePrimaryRepo,
   type AuditedAgent, type AuditedWorktree, type HerdrPane, type HerdrTab, type HerdrWorkspace,
   type HistoryInfo, type MergedPrEntry, type RawAgentItem, type RawTaskItem, type RawTidyCandidate,
@@ -80,6 +81,7 @@ export function measureSessionHistory(
   });
 
   if (source === "antigravity" || source === "agy") {
+    if (!hasSessionId(agent.sessionId)) return unknown("agy", agyBytes, "missing sessionId");
     const base = join(env.agyConversationsDir ?? join(env.homeDir, ".gemini", "antigravity-cli", "conversations"), `${agent.sessionId}.db`);
     const paths: string[] = [];
     let bytes = 0;
@@ -92,6 +94,7 @@ export function measureSessionHistory(
   }
 
   if (source === "omp") {
+    if (!hasSessionId(agent.sessionId)) return unknown("omp", ompBytes, "missing sessionId");
     const sessionPath = pane?.agent_session?.kind === "path" && typeof pane.agent_session.value === "string" ? pane.agent_session.value : null;
     if (!sessionPath) return unknown("omp", ompBytes, "no exact session .jsonl path reported by Herdr agent_session");
     try {
@@ -107,9 +110,9 @@ export function measureSessionHistory(
 }
 
 function tasksForAgent(agent: RawAgentItem, openTasks: RawTaskItem[], tidyHandle?: string | null): RawTaskItem[] {
-  const aliases = new Set(agentHandleAliases(agent.source, agent.sessionId, tidyHandle));
+  const aliases = new Set(agentHandleAliases(agent.source, agent.sessionId, tidyHandle, agent.paneId));
   return openTasks.filter((t) => {
-    if (t.sessionId) return t.sessionId === agent.sessionId;
+    if (t.sessionId) return hasSessionId(agent.sessionId) && t.sessionId === agent.sessionId;
     if (agent.paneId && t.paneId === agent.paneId) return true;
     return aliases.has(t.handle);
   });
@@ -160,69 +163,9 @@ export function buildAuditReport(env: StaffEnv, options: AuditOptions = {}): Aud
   }
 
   const handleByPaneId = new Map<string, string>();
-  const agents: AuditedAgent[] = rawAgents.map((raw) => {
-    const handle = agentHandle(raw.source, raw.sessionId);
-    const pane = raw.paneId ? paneById.get(raw.paneId) : undefined;
-    const tidy =
-      tidyBySessionId.get(raw.sessionId)
-      ?? (raw.paneId ? tidyByPaneId.get(raw.paneId) : undefined)
-      ?? tidyByHandle.get(handle);
-    const tidyHandle = tidy?.handle ?? null;
-    const aliases = agentHandleAliases(raw.source, raw.sessionId, tidyHandle);
-    const openTasks = tasksForAgent(raw, tasks.open, tidyHandle);
-    const history = measureSessionHistory(raw, pane, env, cfg.rotate_mb);
-    const isChief = Boolean(raw.chief);
-    const busy = isBusyStatus(raw.status);
-    const pinnedHandle = aliases.some((al) => keepHandles.has(al));
-    const pinnedProject = Boolean(raw.project && keepProjects.has(raw.project));
-    const pinnedBranch = Boolean(raw.branch && keepBranches.has(raw.branch));
-    const isProtected = isChief || busy || openTasks.length > 0 || pinnedHandle || pinnedProject || pinnedBranch;
-    const blockers: string[] = [];
-    if (isChief) blockers.push("chief session");
-    if (busy) blockers.push(`status is ${raw.status}`);
-    if (openTasks.length > 0) blockers.push(`open task(s): ${openTasks.map((t) => t.id).join(", ")}`);
-    if (pinnedHandle) blockers.push("pinned handle");
-    if (pinnedProject) blockers.push("pinned project");
-    if (pinnedBranch) blockers.push(`pinned branch: ${raw.branch}`);
-    if (!tidy && !isProtected) blockers.push(`not listed by moshi-hook chief tidy --idle ${idle}`);
-
-    const candidateClose = !isProtected && Boolean(tidy);
-    const candidateRotate = history.needs_rotation;
-    const statusLower = raw.status.toLowerCase();
-    const contextRemaining = typeof raw.contextRemaining === "number" ? raw.contextRemaining : null;
-    const candidateCompact =
-      raw.source.toLowerCase() === "antigravity" &&
-      (statusLower === "idle" || statusLower === "done") &&
-      contextRemaining !== null && contextRemaining <= COMPACT_CONTEXT_REMAINING_MAX &&
-      !candidateClose && !candidateRotate;
-
-    if (raw.paneId) handleByPaneId.set(raw.paneId, handle);
-    return {
-      handle, tidy_handle: tidyHandle, source: raw.source, session_id: raw.sessionId,
-      pane_id: raw.paneId ?? null, tab_id: raw.tabId ?? pane?.tab_id ?? null,
-      workspace_id: pane?.workspace_id ?? null, project: raw.project ?? null,
-      title: raw.title ?? null, status: raw.status, chief: isChief,
-      context_remaining: contextRemaining, branch: raw.branch ?? null,
-      cwd: pane?.cwd ?? null, foreground_cwd: pane?.foreground_cwd ?? null,
-      idle_seconds: tidy?.idleSeconds ?? null, tidy_candidate: Boolean(tidy),
-      open_tasks: openTasks.map((t) => t.id), history,
-      eligibility: { protected: isProtected, candidate_close: candidateClose, candidate_compact: candidateCompact, candidate_rotate: candidateRotate, blockers },
-    };
-  });
-
-  const idleShellPanes: IdleShellPane[] = herdr.panes
-    .filter((p) => !p.agent && !handleByPaneId.has(p.pane_id))
-    .map((p) => {
-      const blockers: string[] = [];
-      let isProtected = false;
-      if (chiefWorkspaceIds.has(p.workspace_id) || chiefTabIds.has(p.tab_id)) { isProtected = true; blockers.push("inside Chief workspace/tab"); }
-      if (isBusyStatus(p.agent_status)) { isProtected = true; blockers.push(`pane status is ${p.agent_status}`); }
-      return {
-        pane_id: p.pane_id, workspace_id: p.workspace_id, tab_id: p.tab_id,
-        cwd: p.cwd ?? null, foreground_cwd: p.foreground_cwd ?? null, terminal_title: p.terminal_title ?? null,
-        protected: isProtected, candidate_close: !isProtected, blockers,
-      };
-    });
+  for (const raw of rawAgents) {
+    if (raw.paneId) handleByPaneId.set(raw.paneId, agentHandle(raw.source, raw.sessionId, raw.paneId));
+  }
 
   const mergedPrCache = new Map<string, MergedPrEntry[] | null>();
   const worktrees: AuditedWorktree[] = [];
@@ -239,6 +182,103 @@ export function buildAuditReport(env: StaffEnv, options: AuditOptions = {}): Aud
       }));
     }
   }
+
+  const wtMerged = (w: AuditedWorktree) => w.reachability.status === "reachable" || w.reachability.status === "merged_pr";
+  const matchWorktreeForRaw = (raw: RawAgentItem, handle: string, cwd: string | null) =>
+    worktrees.find((w) =>
+      w.occupants.some((o) => (raw.paneId && o.pane_id === raw.paneId) || (hasSessionId(raw.sessionId) && o.handle !== null && o.handle === handle)) ||
+      (cwd ? pathContains(w.path, cwd) : false),
+    );
+
+  const agents: AuditedAgent[] = rawAgents.map((raw) => {
+    const sessionless = !hasSessionId(raw.sessionId);
+    const sessionId = sessionless ? null : raw.sessionId!.trim();
+    const handle = agentHandle(raw.source, sessionId, raw.paneId);
+    const pane = raw.paneId ? paneById.get(raw.paneId) : undefined;
+    const tidy = sessionless
+      ? undefined
+      : (tidyBySessionId.get(sessionId!)
+        ?? (raw.paneId ? tidyByPaneId.get(raw.paneId) : undefined)
+        ?? tidyByHandle.get(handle));
+    const tidyHandle = tidy?.handle ?? null;
+    const aliases = agentHandleAliases(raw.source, sessionId, tidyHandle, raw.paneId);
+    const openTasks = tasksForAgent(raw, tasks.open, tidyHandle);
+    const finishedTasks = tasksForAgent(raw, tasks.ended.filter((t) => (t.state ?? "").toLowerCase() === "finished"), tidyHandle);
+    const history = measureSessionHistory(raw, pane, env, cfg.rotate_mb);
+    const isChief = Boolean(raw.chief);
+    const busy = isBusyStatus(raw.status);
+    const finishedStatus = isFinishedAgentStatus(raw.status);
+    const pinnedHandle = aliases.some((al) => keepHandles.has(al));
+    const pinnedProject = Boolean(raw.project && keepProjects.has(raw.project));
+    const pinnedBranch = Boolean(raw.branch && keepBranches.has(raw.branch));
+    const isProtected = isChief || busy || openTasks.length > 0 || pinnedHandle || pinnedProject || pinnedBranch || sessionless;
+
+    const wt = matchWorktreeForRaw(raw, handle, pane?.cwd ?? null);
+    const wtOtherOccupants = wt ? wt.occupants.filter((o) => o.pane_id !== raw.paneId) : [];
+    const wtSafe = wt ? (wt.exists && !wt.dirty && !wt.eligibility.protected && wtOtherOccupants.length === 0 && wtMerged(wt)) : false;
+
+    const blockers: string[] = [];
+    if (sessionless) blockers.push("missing sessionId");
+    if (isChief) blockers.push("chief session");
+    if (busy) blockers.push(`status is ${raw.status}`);
+    if (openTasks.length > 0) blockers.push(`open task(s): ${openTasks.map((t) => t.id).join(", ")}`);
+    if (pinnedHandle) blockers.push("pinned handle");
+    if (pinnedProject) blockers.push("pinned project");
+    if (pinnedBranch) blockers.push(`pinned branch: ${raw.branch}`);
+
+    let closeReason: AuditedAgent["eligibility"]["close_reason"] = null;
+    if (!isProtected) {
+      if (wt) {
+        if (finishedStatus && wtSafe) closeReason = "merged_wt";
+        else if (!finishedStatus && tidy && wtSafe) closeReason = "tidy_idle";
+        else if (!finishedStatus && !tidy) blockers.push(`status is ${raw.status}`);
+        // When wt is unsafe, formatProdAudit emits why: "wt_blocked" with wt_why details.
+      } else {
+        if (finishedStatus && finishedTasks.length > 0) closeReason = "ended_task";
+        else if (tidy) closeReason = "tidy_idle";
+        else if (!finishedStatus) blockers.push(`status is ${raw.status}`);
+        else blockers.push(`no finished task and not listed by moshi-hook chief tidy --idle ${idle}`);
+      }
+    }
+
+    const candidateClose = !isProtected && (wt ? (closeReason !== null && wtSafe) : closeReason !== null);
+    const candidateRotate = !sessionless && history.needs_rotation;
+    const contextRemaining = typeof raw.contextRemaining === "number" ? raw.contextRemaining : null;
+    const candidateCompact =
+      !sessionless &&
+      raw.source.toLowerCase() === "antigravity" &&
+      finishedStatus &&
+      contextRemaining !== null && contextRemaining <= COMPACT_CONTEXT_REMAINING_MAX &&
+      !candidateClose && !candidateRotate && !(wt && !wtSafe && finishedStatus);
+
+    return {
+      handle, tidy_handle: tidyHandle, source: raw.source, session_id: sessionId,
+      pane_id: raw.paneId ?? null, tab_id: raw.tabId ?? pane?.tab_id ?? null,
+      workspace_id: pane?.workspace_id ?? null, project: raw.project ?? null,
+      title: raw.title ?? null, status: raw.status, chief: isChief,
+      context_remaining: contextRemaining, branch: raw.branch ?? null,
+      cwd: pane?.cwd ?? null, foreground_cwd: pane?.foreground_cwd ?? null,
+      idle_seconds: tidy?.idleSeconds ?? null, tidy_candidate: Boolean(tidy),
+      open_tasks: openTasks.map((t) => t.id),
+      finished_tasks: finishedTasks.map((t) => t.id),
+      history,
+      eligibility: { protected: isProtected, candidate_close: candidateClose, close_reason: candidateClose ? closeReason : null, candidate_compact: candidateCompact, candidate_rotate: candidateRotate, blockers },
+    };
+  });
+
+  const idleShellPanes: IdleShellPane[] = herdr.panes
+    .filter((p) => !p.agent && !handleByPaneId.has(p.pane_id))
+    .map((p) => {
+      const blockers: string[] = [];
+      let isProtected = false;
+      if (chiefWorkspaceIds.has(p.workspace_id) || chiefTabIds.has(p.tab_id)) { isProtected = true; blockers.push("inside Chief workspace/tab"); }
+      if (isBusyStatus(p.agent_status)) { isProtected = true; blockers.push(`pane status is ${p.agent_status}`); }
+      return {
+        pane_id: p.pane_id, workspace_id: p.workspace_id, tab_id: p.tab_id,
+        cwd: p.cwd ?? null, foreground_cwd: p.foreground_cwd ?? null, terminal_title: p.terminal_title ?? null,
+        protected: isProtected, candidate_close: !isProtected, blockers,
+      };
+    });
 
   return {
     generated_at: new Date(env.nowMs ?? Date.now()).toISOString(),
@@ -265,6 +305,7 @@ export function buildAuditReport(env: StaffEnv, options: AuditOptions = {}): Aud
 }
 
 function terseCode(blocker: string, idleThreshold: string): string {
+  if (blocker === "missing sessionId") return "no_session";
   if (blocker === "chief session" || blocker === "occupied by Chief") return "chief";
   if (blocker === "pinned handle") return "pin:h";
   if (blocker === "pinned project") return "pin:p";
@@ -274,6 +315,7 @@ function terseCode(blocker: string, idleThreshold: string): string {
   const tasks = /^open task\(s\): (.+)$/.exec(blocker);
   if (tasks) return `task:${tasks[1]!.replaceAll(", ", ",")}`;
   if (blocker.startsWith("not listed by moshi-hook chief tidy --idle ")) return `idle<${idleThreshold}`;
+  if (blocker.startsWith("no finished task and not listed by moshi-hook chief tidy --idle ")) return `no_finished_task,idle<${idleThreshold}`;
   const dirty = /^worktree has (\d+) uncommitted change\(s\)$/.exec(blocker);
   if (dirty) return `dirty(${dirty[1]})`;
   const occBusy = /^occupant pane (\S+) is (\S+)$/.exec(blocker);
@@ -318,7 +360,8 @@ export interface ProdAuditCloseEntry {
   occ?: 0;
   reach?: "reachable" | "merged_pr";
   pr?: number;
-  br_del?: "safe_d" | "squash_caveat";
+  br_del?: "safe_d" | "merged_pr_D";
+  why_close?: "merged_wt" | "ended_task" | "tidy_idle";
 }
 
 export interface ProdAuditShellEntry {
@@ -377,7 +420,7 @@ function attachWorktreeMeta(entry: ProdAuditCloseEntry, wt: AuditedWorktree) {
   entry.occ = 0;
   if (wt.reachability.status === "reachable" || wt.reachability.status === "merged_pr") {
     entry.reach = wt.reachability.status;
-    if (wt.branch) entry.br_del = wt.reachability.status === "merged_pr" ? "squash_caveat" : "safe_d";
+    if (wt.branch) entry.br_del = wt.reachability.status === "merged_pr" ? "merged_pr_D" : "safe_d";
   }
   if (wt.reachability.pr_number !== null) entry.pr = wt.reachability.pr_number;
 }
@@ -397,7 +440,7 @@ export function formatProdAudit(report: AuditReport): ProdAuditReport {
   const wtMerged = (w: AuditedWorktree) => w.reachability.status === "reachable" || w.reachability.status === "merged_pr";
   const matchWorktree = (a: AuditedAgent) =>
     report.worktrees.find((w) =>
-      w.occupants.some((o) => (a.pane_id && o.pane_id === a.pane_id) || (o.handle !== null && o.handle === a.handle)) ||
+      w.occupants.some((o) => (a.pane_id && o.pane_id === a.pane_id) || (hasSessionId(a.session_id) && o.handle !== null && o.handle === a.handle)) ||
       (a.cwd ? pathContains(w.path, a.cwd) : false),
     );
   const wsById = new Map(report.multiplexers.herdr_workspaces.map((w) => [w.workspace_id, w]));
@@ -423,6 +466,7 @@ export function formatProdAudit(report: AuditReport): ProdAuditReport {
         const otherOccupants = wt.occupants.filter((o) => o.pane_id !== a.pane_id);
         if (wt.exists && !wt.dirty && !wt.eligibility.protected && otherOccupants.length === 0 && wtMerged(wt)) {
           const entry: ProdAuditCloseEntry = { ...meta };
+          if (a.eligibility.close_reason) entry.why_close = a.eligibility.close_reason;
           attachWorktreeMeta(entry, wt);
           close.push(entry);
         } else {
@@ -437,8 +481,20 @@ export function formatProdAudit(report: AuditReport): ProdAuditReport {
           keep.push(keepEntry);
         }
       } else {
-        close.push({ ...meta });
+        const entry: ProdAuditCloseEntry = { ...meta };
+        if (a.eligibility.close_reason) entry.why_close = a.eligibility.close_reason;
+        close.push(entry);
       }
+    } else if (!a.eligibility.protected && wt && isFinishedAgentStatus(a.status)) {
+      const wtReasons = [...new Set(
+        wt.eligibility.blockers
+          .map((b) => terseCode(b, report.idle_threshold))
+          .filter((code) => !code.startsWith(`occ:${a.pane_id ?? "\0"}`)),
+      )];
+      const keepEntry: ProdAuditKeepEntry = { ...meta, wt: wt.path, why: "wt_blocked", wt_why: wtReasons.join(",") || "blocked" };
+      if (wt.branch) keepEntry.br = wt.branch;
+      if (wt.reachability.pr_number !== null) keepEntry.pr = wt.reachability.pr_number;
+      keep.push(keepEntry);
     } else {
       const agentCodes = [...new Set(a.eligibility.blockers.map((b) => terseCode(b, report.idle_threshold)))];
       const keepEntry: ProdAuditKeepEntry = { ...meta, why: agentCodes.join(",") || "kept" };

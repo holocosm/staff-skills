@@ -39,7 +39,7 @@ export interface StaffEnv {
 
 export interface RawAgentItem {
   source: string;
-  sessionId: string;
+  sessionId?: string | null;
   tabId?: string;
   paneId?: string;
   title?: string;
@@ -119,6 +119,7 @@ export interface HistoryInfo {
 export interface AgentEligibility {
   protected: boolean;
   candidate_close: boolean;
+  close_reason: "merged_wt" | "ended_task" | "tidy_idle" | null;
   candidate_compact: boolean;
   candidate_rotate: boolean;
   blockers: string[];
@@ -128,7 +129,7 @@ export interface AuditedAgent {
   handle: string;
   tidy_handle: string | null;
   source: string;
-  session_id: string;
+  session_id: string | null;
   pane_id: string | null;
   tab_id: string | null;
   workspace_id: string | null;
@@ -143,6 +144,7 @@ export interface AuditedAgent {
   idle_seconds: number | null;
   tidy_candidate: boolean;
   open_tasks: string[];
+  finished_tasks: string[];
   history: HistoryInfo;
   eligibility: AgentEligibility;
 }
@@ -251,24 +253,46 @@ export function loadChiefStaffConfig(configPath: string | undefined, warnings: s
 
 const UUID_V7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-export const isUuidV7 = (sessionId: string) => UUID_V7_RE.test(sessionId);
+export const hasSessionId = (sessionId: string | null | undefined): sessionId is string =>
+  typeof sessionId === "string" && sessionId.trim().length > 0;
 
-/** Canonical, collision-free agent handle using the full session ID. */
-export const agentHandle = (source: string, sessionId: string) => `${source}:${sessionId}`;
+export const isUuidV7 = (sessionId: string | null | undefined) =>
+  hasSessionId(sessionId) && UUID_V7_RE.test(sessionId.trim());
+
+/** Canonical, collision-free agent handle using the full session ID (or `<source>@<paneId>` when sessionless). */
+export const agentHandle = (
+  source: string,
+  sessionId: string | null | undefined,
+  paneId?: string | null,
+): string => {
+  const safeSource = typeof source === "string" && source.trim().length > 0 ? source.trim() : "unknown";
+  if (hasSessionId(sessionId)) return `${safeSource}:${sessionId.trim()}`;
+  const safePane = typeof paneId === "string" && paneId.trim().length > 0 ? paneId.trim() : null;
+  return safePane ? `${safeSource}@${safePane}` : `${safeSource}:unknown`;
+};
 
 /**
  * Exact, collision-safe aliases for matching an agent handle.
  * Never includes the 8-char timestamp prefix of a UUIDv7 session (e.g. omp),
  * which collides across sessions created within the same ~65.5s window.
  */
-export function agentHandleAliases(source: string, sessionId: string, tidyHandle?: string | null): string[] {
-  const out = new Set([`${source}:${sessionId}`]);
+export function agentHandleAliases(
+  source: string,
+  sessionId: string | null | undefined,
+  tidyHandle?: string | null,
+  paneId?: string | null,
+): string[] {
+  const safeSource = typeof source === "string" && source.trim().length > 0 ? source.trim() : "unknown";
+  const out = new Set([agentHandle(safeSource, sessionId, paneId)]);
   if (tidyHandle) out.add(tidyHandle);
-  if (isUuidV7(sessionId)) {
-    if (sessionId.length >= 13) out.add(`${source}:${sessionId.slice(0, 13)}`);
-  } else {
-    out.add(`${source}:${sessionId.slice(0, 8)}`);
-    if (sessionId.length >= 13) out.add(`${source}:${sessionId.slice(0, 13)}`);
+  if (hasSessionId(sessionId)) {
+    const sid = sessionId.trim();
+    if (isUuidV7(sid)) {
+      if (sid.length >= 13) out.add(`${safeSource}:${sid.slice(0, 13)}`);
+    } else {
+      out.add(`${safeSource}:${sid.slice(0, 8)}`);
+      if (sid.length >= 13) out.add(`${safeSource}:${sid.slice(0, 13)}`);
+    }
   }
   return [...out];
 }
@@ -290,6 +314,11 @@ export const isBusyStatus = (status: string | undefined) => {
   return s === "working" || s === "blocked" || s === "waiting";
 };
 
+export const isFinishedAgentStatus = (status: string | undefined) => {
+  const s = (status ?? "").toLowerCase();
+  return s === "idle" || s === "done";
+};
+
 function runJson<T>(env: StaffEnv, cmd: string[], warnings: string[]): T | null {
   const res = env.run(cmd);
   if (res.exitCode !== 0) {
@@ -302,14 +331,27 @@ function runJson<T>(env: StaffEnv, cmd: string[], warnings: string[]): T | null 
 }
 
 export function fetchAgents(env: StaffEnv, warnings: string[]): RawAgentItem[] {
-  const data = runJson<{ items?: RawAgentItem[]; local?: { items?: RawAgentItem[] } }>(
+  const data = runJson<{ items?: unknown[]; local?: { items?: unknown[] } }>(
     env, ["moshi-hook", "chief", "agents", "--json"], warnings,
   );
   if (!data) return [];
-  if (Array.isArray(data.local?.items)) return data.local.items;
-  if (Array.isArray(data.items)) return data.items;
-  warnings.push("moshi-hook chief agents --json returned unexpected shape");
-  return [];
+  const rawItems = Array.isArray(data.local?.items)
+    ? data.local.items
+    : Array.isArray(data.items)
+      ? data.items
+      : null;
+  if (!rawItems) {
+    warnings.push("moshi-hook chief agents --json returned unexpected shape");
+    return [];
+  }
+  return rawItems.flatMap((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+    const item = entry as Record<string, unknown>;
+    const source = typeof item.source === "string" && item.source.trim().length > 0 ? item.source.trim() : "unknown";
+    const sessionId = hasSessionId(item.sessionId as string | null | undefined) ? (item.sessionId as string).trim() : null;
+    const status = typeof item.status === "string" && item.status.trim().length > 0 ? item.status.trim() : "unknown";
+    return [{ ...(item as unknown as RawAgentItem), source, sessionId, status }];
+  });
 }
 
 export function fetchTasks(env: StaffEnv, warnings: string[]): { open: RawTaskItem[]; ended: RawTaskItem[] } {
@@ -325,6 +367,7 @@ export function fetchTidyPreview(env: StaffEnv, idle: string, warnings: string[]
   );
   if (!data) return [];
   if (Array.isArray(data.candidates)) return data.candidates;
+  if (data.candidates === undefined && Object.keys(data).length === 0) return [];
   warnings.push("moshi-hook chief tidy --json returned unexpected shape");
   return [];
 }
