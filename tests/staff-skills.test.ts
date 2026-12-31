@@ -849,6 +849,7 @@ describe("staff-setup", () => {
         keep_branches: ["release/v1"],
         rotate_mb: { agy: 30, omp: 15 },
         agy_history: { older_than: "24h", keep_recent: 15 },
+        trust_roots: ["~/.herdr/worktrees", "~/Workspace"],
       };
       mkdirSync(join(dir, "chief"), { recursive: true });
       writeFileSync(configPath, JSON.stringify(custom, null, 2));
@@ -860,6 +861,7 @@ describe("staff-setup", () => {
       expect(present.summary.some((line) => line.includes("origin/develop"))).toBe(true);
       expect(present.summary.some((line) => line.includes("alpha"))).toBe(true);
       expect(present.summary.some((line) => line.includes("older_than=24h"))).toBe(true);
+      expect(present.summary.some((line) => line.includes("~/.herdr/worktrees, ~/Workspace"))).toBe(true);
     });
   });
 
@@ -1004,6 +1006,70 @@ describe("staff-setup", () => {
       const disabledCli = runCli(["--set", "agy_history=null"]);
       expect(disabledCli.exitCode).toBe(0);
       expect(JSON.parse(disabledCli.stdout.trim()).config.agy_history).toBeNull();
+    });
+  });
+
+  test("supports trust_roots validation, default, fail-closed empty list, merge, and CLI --set overrides", () => {
+    withTempDir((dir) => {
+      const configPath = join(dir, "chief", "chief-staff.json");
+      const script = resolve(import.meta.dir, "../skills/staff-setup/scripts/setup.ts");
+      const runCli = (args: string[]) => defaultCommandRunner(["bun", "--no-env-file", script, "--config", configPath, ...args]);
+
+      expect(DEFAULT_CONFIG.trust_roots).toEqual(["~/.herdr/worktrees"]);
+      expect(showConfig({ configPath }).config.trust_roots).toEqual(["~/.herdr/worktrees"]);
+
+      // Reject unsafe entries and invalid types without creating config
+      expect(() => updateConfig({ configPath, patch: { trust_roots: "not-an-array" } })).toThrow(/trust_roots/i);
+      expect(() => updateConfig({ configPath, patch: { trust_roots: [""] } })).toThrow(/non-empty/i);
+      expect(() => updateConfig({ configPath, patch: { trust_roots: ["   "] } })).toThrow(/non-empty/i);
+      expect(() => updateConfig({ configPath, patch: { trust_roots: [123] } })).toThrow(/non-empty/i);
+      expect(() => updateConfig({ configPath, patch: { trust_roots: ["~"] } })).toThrow(/home directory/i);
+      expect(() => updateConfig({ configPath, patch: { trust_roots: ["~/"] } })).toThrow(/home directory/i);
+      expect(() => updateConfig({ configPath, patch: { trust_roots: ["~/."] } })).toThrow(/home directory/i);
+      expect(() => updateConfig({ configPath, patch: { trust_roots: ["~/../etc"] } })).toThrow(/home directory/i);
+      expect(() => updateConfig({ configPath, patch: { trust_roots: ["~/Workspace/.."] } })).toThrow(/home directory/i);
+      expect(() => updateConfig({ configPath, patch: { trust_roots: ["~//etc"] } })).toThrow(/home directory/i);
+      expect(() => updateConfig({ configPath, patch: { trust_roots: ["/"] } })).toThrow(/root/i);
+      expect(() => updateConfig({ configPath, patch: { trust_roots: ["///"] } })).toThrow(/root/i);
+      expect(() => updateConfig({ configPath, patch: { trust_roots: ["/tmp/.."] } })).toThrow(/root/i);
+      expect(() => updateConfig({ configPath, patch: { trust_roots: ["relative/path"] } })).toThrow(/absolute/i);
+      expect(existsSync(configPath)).toBe(false);
+
+      // Initialize default config
+      const init = runCli([]);
+      expect(init.exitCode).toBe(0);
+      expect(JSON.parse(readFileSync(configPath, "utf8")).trust_roots).toEqual(["~/.herdr/worktrees"]);
+
+      // Merge additional root via --update and deduplicate
+      const merged = updateConfig({
+        configPath,
+        merge: true,
+        patch: { trust_roots: ["~/.herdr/worktrees", "~/Workspace/my-app", "~/Workspace/my-app"] },
+      });
+      expect(merged.status).toBe("updated");
+      expect(merged.config.trust_roots).toEqual(["~/.herdr/worktrees", "~/Workspace/my-app"]);
+      expect(merged.diff).toEqual({
+        trust_roots: {
+          before: ["~/.herdr/worktrees"],
+          after: ["~/.herdr/worktrees", "~/Workspace/my-app"],
+        },
+      });
+
+      // Replace via CLI --set
+      const setRes = runCli(["--set", "trust_roots=~/Workspace,/opt/worktrees"]);
+      expect(setRes.exitCode).toBe(0);
+      expect(JSON.parse(setRes.stdout.trim()).config.trust_roots).toEqual(["~/Workspace", "/opt/worktrees"]);
+
+      // Explicit empty array disables --trust (fail-closed) and persists
+      const clearRes = runCli(["--set", "trust_roots="]);
+      expect(clearRes.exitCode).toBe(0);
+      expect(JSON.parse(clearRes.stdout.trim()).config.trust_roots).toEqual([]);
+      expect(showConfig({ configPath }).config.trust_roots).toEqual([]);
+      expect(showConfig({ configPath }).summary.some((line) => line.includes("trust_roots: (none)"))).toBe(true);
+
+      // Merging empty list leaves existing empty list unchanged
+      const noop = updateConfig({ configPath, merge: true, patch: { trust_roots: [] } });
+      expect(noop.status).toBe("unchanged");
     });
   });
 });

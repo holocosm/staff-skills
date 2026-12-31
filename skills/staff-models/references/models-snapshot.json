@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "snapshot_date": "2026-12-31",
+  "source": "agy models",
+  "docs_url": "https://antigravity.google/docs/models.md",
+  "tiers": {
+    "routine_docs_small_fixes": "gemini-helium-medium",
+    "standard_implementation_pr": "gemini-helium-high",
+    "audit_eval_deep_rca_multifile": "gemini-4-neon-high",
+    "peak_complexity_escalation": "gemini-4-carbon-high"
+  },
+  "non_default_alternatives": [
+    "claude-opus-5-5-low",
+    "claude-opus-5-5-medium",
+    "claude-opus-5-5-high",
+    "claude-sonnet-5-5-low",
+    "claude-sonnet-5-5-medium",
+    "claude-sonnet-5-5-high",
+    "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator"
+  ],
+  "models": [
+    { "id": "gemini-4-neon-high", "label": "Gemini Neon (High)" },
+    { "id": "gemini-4-neon-xhigh", "label": "Gemini Neon (XHigh)" },
+    { "id": "gemini-4-neon-medium", "label": "Gemini Neon (Medium)" },
+    { "id": "gemini-4-neon-low", "label": "Gemini Neon (Low)" },
+    { "id": "gemini-4-carbon-medium", "label": "Gemini Carbon (Medium)" },
+    { "id": "gemini-4-carbon-high", "label": "Gemini Carbon (High)" },
+    { "id": "gemini-4-carbon-low", "label": "Gemini Carbon (Low)" },
+    { "id": "gemini-helium-high", "label": "Gemini Helium (High)" },
+    { "id": "gemini-helium-xhigh", "label": "Gemini Helium (XHigh)" },
+    { "id": "gemini-helium-medium", "label": "Gemini Helium (Medium)" },
+    { "id": "gemini-helium-low", "label": "Gemini Helium (Low)" },
+    { "id": "gemini-4-hydrogen-high", "label": "Gemini Hydrogen (High)" },
+    { "id": "gemini-4-hydrogen-xhigh", "label": "Gemini Hydrogen (XHigh)" },
+    { "id": "gemini-4-hydrogen-medium", "label": "Gemini Hydrogen (Medium)" },
+    { "id": "gemini-4-hydrogen-low", "label": "Gemini Hydrogen (Low)" },
+    { "id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)" },
+    { "id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)" },
+    { "id": "claude-opus-5-5-low", "label": "Claude Opus 5.5 (Low)" },
+    { "id": "claude-opus-5-5-medium", "label": "Claude Opus 5.5 (Medium)" },
+    { "id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)" },
+    { "id": "claude-sonnet-5-5-low", "label": "Claude Sonnet 5.5 (Low)" },
+    { "id": "claude-sonnet-5-5-medium", "label": "Claude Sonnet 5.5 (Medium)" },
+    { "id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)" }
+  ]
+}
