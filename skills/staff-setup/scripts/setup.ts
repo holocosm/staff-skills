@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, posix } from "node:path";
 import { parseArgs } from "node:util";
 
 export interface AgyHistoryConfig {
@@ -15,6 +15,7 @@ export interface StaffConfig {
   keep_branches: string[];
   rotate_mb: { agy: number; omp: number };
   agy_history: AgyHistoryConfig | null;
+  trust_roots: string[];
 }
 
 export const DEFAULT_CONFIG: StaffConfig = {
@@ -25,6 +26,7 @@ export const DEFAULT_CONFIG: StaffConfig = {
   keep_branches: [],
   rotate_mb: { agy: 25, omp: 20 },
   agy_history: { older_than: "7d", keep_recent: 20 },
+  trust_roots: ["~/.herdr/worktrees"],
 };
 
 const ALLOWED_TOP_KEYS = new Set([
@@ -35,6 +37,7 @@ const ALLOWED_TOP_KEYS = new Set([
   "keep_branches",
   "rotate_mb",
   "agy_history",
+  "trust_roots",
 ]);
 const ALLOWED_ROTATE_KEYS = new Set(["agy", "omp"]);
 const ALLOWED_AGY_HISTORY_KEYS = new Set(["older_than", "keep_recent"]);
@@ -102,6 +105,7 @@ const cloneDefaultConfig = (): StaffConfig => ({
   keep_branches: [],
   rotate_mb: { ...DEFAULT_CONFIG.rotate_mb },
   agy_history: DEFAULT_CONFIG.agy_history ? { ...DEFAULT_CONFIG.agy_history } : null,
+  trust_roots: [...DEFAULT_CONFIG.trust_roots],
 });
 
 const resolveConfigPath = (configPath?: string): string =>
@@ -177,6 +181,15 @@ function readNormalizedConfig(configPath: string): { exists: boolean; config: St
     }
     base.agy_history = ah;
   }
+  if (Array.isArray(parsed.trust_roots)) {
+    const roots: string[] = [];
+    for (const v of parsed.trust_roots) {
+      if (typeof v !== "string") continue;
+      const trimmed = v.trim();
+      if (trimmed.length > 0 && !roots.includes(trimmed)) roots.push(trimmed);
+    }
+    base.trust_roots = roots;
+  }
   return { exists: true, config: base, existingKeys };
 }
 
@@ -188,6 +201,40 @@ function validateStringList(key: string, value: unknown): string[] {
       throw new Error(`${key} entries must be non-empty strings`);
     }
     const trimmed = item.trim();
+    if (!out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
+
+const HOME_SENTINEL = "/__home__";
+
+function validateTrustRoots(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    throw new Error("trust_roots must be an array of safe directory path prefixes");
+  }
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || item.trim().length === 0) {
+      throw new Error("trust_roots entries must be non-empty strings");
+    }
+    const trimmed = item.trim();
+    if (trimmed === "~") {
+      throw new Error("trust_roots entry '~' is not allowed (refusing to trust the entire home directory)");
+    }
+    if (trimmed.startsWith("~/")) {
+      const rel = trimmed.slice(2);
+      const normalized = posix.resolve(HOME_SENTINEL, rel);
+      if (normalized === "/" || normalized === HOME_SENTINEL || !normalized.startsWith(`${HOME_SENTINEL}/`)) {
+        throw new Error(`trust_roots entry '${trimmed}' must resolve inside the home directory (not '~' or '/')`);
+      }
+    } else {
+      if (!isAbsolute(trimmed)) {
+        throw new Error(`trust_roots entry '${trimmed}' must be an absolute path or start with '~/'`);
+      }
+      if (posix.resolve(trimmed) === "/") {
+        throw new Error(`trust_roots entry '${trimmed}' is not allowed (refusing filesystem root '/')`);
+      }
+    }
     if (!out.includes(trimmed)) out.push(trimmed);
   }
   return out;
@@ -220,6 +267,8 @@ function validatePatch(patch: unknown): Partial<StaffConfig> {
       validated.target_ref = value.trim();
     } else if (key === "keep_handles" || key === "keep_projects" || key === "keep_branches") {
       validated[key] = validateStringList(key, value);
+    } else if (key === "trust_roots") {
+      validated.trust_roots = validateTrustRoots(value);
     } else if (key === "rotate_mb") {
       if (!isPlainObject(value)) throw new Error("rotate_mb must be an object with agy/omp numbers");
       const nextRot: Partial<StaffConfig["rotate_mb"]> = {};
@@ -286,6 +335,7 @@ function formatSummaryLines(config: StaffConfig): string[] {
     `keep_branches: ${list(config.keep_branches)}`,
     `rotate_mb: agy=${config.rotate_mb.agy}MB, omp=${config.rotate_mb.omp}MB`,
     `agy_history: ${agyHistorySummary}`,
+    `trust_roots: ${list(config.trust_roots)}`,
   ];
 }
 
@@ -384,6 +434,9 @@ export function updateConfig(options: UpdateConfigOptions): UpdateConfigReport {
       omp: validated.rotate_mb?.omp ?? current.rotate_mb.omp,
     },
     agy_history: nextAgyHistory,
+    trust_roots: validated.trust_roots
+      ? mergeStringLists(current.trust_roots, validated.trust_roots, merge)
+      : [...current.trust_roots],
   };
 
   const diff: Record<string, FieldDiff> = {};
@@ -401,6 +454,9 @@ export function updateConfig(options: UpdateConfigOptions): UpdateConfigReport {
       next.agy_history.older_than === current.agy_history.older_than &&
       next.agy_history.keep_recent === current.agy_history.keep_recent);
   if (!sameAgyHistory) diff.agy_history = { before: current.agy_history, after: next.agy_history };
+  if (!sameStringArray(next.trust_roots, current.trust_roots)) {
+    diff.trust_roots = { before: current.trust_roots, after: next.trust_roots };
+  }
 
   const changed = Object.keys(diff).length > 0;
   let status: UpdateConfigReport["status"];
@@ -442,7 +498,7 @@ function parseSetPairs(pairs: string[]): Record<string, unknown> {
       const num = Number(rawVal.trim());
       const existing = isPlainObject(patch.agy_history) ? patch.agy_history : {};
       patch.agy_history = { ...existing, keep_recent: num };
-    } else if (key === "keep_handles" || key === "keep_projects" || key === "keep_branches") {
+    } else if (key === "keep_handles" || key === "keep_projects" || key === "keep_branches" || key === "trust_roots") {
       patch[key] = rawVal.trim() === "" ? [] : rawVal.split(",").map((v) => v.trim());
     } else {
       patch[key] = rawVal;
